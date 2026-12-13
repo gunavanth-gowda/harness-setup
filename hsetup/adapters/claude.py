@@ -253,12 +253,15 @@ def known_marketplaces():
 
 
 def recovery_paths(project_path=None):
-    """Config files a plugin/MCP removal or replacement can change."""
-    paths = [home() / "settings.json", home() / "settings.local.json",
-             home() / "plugins" / "installed_plugins.json", home() / "plugins" / "known_marketplaces.json"]
+    """Config files a plugin/MCP command can change. Everything is copied for recovery; on a failed
+    step only what the commands themselves own is rolled back, and busy files only by key
+    (the running session rewrites ~/.claude.json and settings.json constantly)."""
+    plugins = home() / "plugins"
+    out = [{"path": str(plugins / "installed_plugins.json")}, {"path": str(plugins / "known_marketplaces.json")},
+           {"path": str(home() / "settings.json"), "keys": [["enabledPlugins"], ["extraKnownMarketplaces"]]},
+           {"path": str(home() / "settings.local.json"), "rollback": False},
+           {"path": str(claude_json()), "keys": [["mcpServers"]] + (
+               [["projects", str(project_path), "mcpServers"]] if project_path else [])}]
     if project_path:
-        paths.append(Path(project_path) / ".claude" / "settings.local.json")
-    # ~/.claude.json is rewritten by the running session all the time, so a rollback may only put
-    # back the parts `claude mcp ...` edits, never the whole file.
-    keys = [["mcpServers"]] + ([["projects", str(project_path), "mcpServers"]] if project_path else [])
-    return [str(p) for p in paths] + [{"path": str(claude_json()), "keys": keys}]
+        out.append({"path": str(Path(project_path) / ".claude" / "settings.local.json"), "rollback": False})
+    return out

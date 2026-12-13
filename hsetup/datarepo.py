@@ -7,7 +7,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from .core import dump_json, hsetup_home, item_id, load_json, normalize_remote, now
+from .core import IGNORED_NAMES, dump_json, hsetup_home, item_id, load_json, normalize_remote, now
 
 MARKER = "harness-setup.json"
 SCHEMA = 1
@@ -183,15 +183,16 @@ def _identity():
 
 def commit_push(message, push=True, repo=None):
     d = data_dir()
+    if push:  # refuse before committing, so nothing from a refused destination is left in the clone
+        target = repo or load_state().get("repo")
+        if target:
+            verify_destination(target)
     run(["git", "add", "-A"], cwd=d)
     if subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=d).returncode == 0:
         return False
     run(["git"] + _identity() + ["commit", "-q", "-m", message], cwd=d)
     if not push:
         return True
-    target = repo or load_state().get("repo")
-    if target:
-        verify_destination(target)
     push = subprocess.run(["git", "push", "-q", "-u", "origin", "HEAD"], cwd=d,
                           capture_output=True, text=True)
     if push.returncode != 0:
@@ -213,7 +214,7 @@ def _write_items(dst, items, meta):
         src = it.pop("_path", None)
         if src:
             shutil.copytree(src, files / it["kind"] / it["key"], symlinks=True,
-                            ignore=shutil.ignore_patterns("__pycache__", ".DS_Store", ".git"))
+                            ignore=shutil.ignore_patterns(*IGNORED_NAMES))
         clean.append(it)
     dump_json(dst / "inventory.json", dict(meta, items=clean))
 

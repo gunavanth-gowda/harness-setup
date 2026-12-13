@@ -195,7 +195,7 @@ def source_id(src):
     kind = src.get("type")
     if kind == "github" and src.get("repo"):
         return normalize_remote("github.com/%s" % src["repo"])
-    if kind == "git" and src.get("url") and "<SET-ME:" not in src["url"]:
+    if kind == "git" and src.get("url"):  # a redacted login is dropped, host + path still identify it
         return normalize_remote(src["url"])
     if kind == "local" and src.get("path"):
         return "local:%s" % src["path"]
@@ -221,6 +221,9 @@ def skip(kind, key, reason):
     SKIPPED.append({"kind": kind, "key": key, "reason": reason})
 
 
+IGNORED_NAMES = (".DS_Store", "__pycache__", ".git")  # never copied, so never scanned either
+
+
 def unsafe_links(root):
     """Symlinks under `root` that are absolute or point outside it. Copying those
     (or restoring them elsewhere) would pull in or expose unrelated files."""
@@ -228,7 +231,7 @@ def unsafe_links(root):
     base = root.resolve()
     bad = []
     for p in root.rglob("*"):
-        if not p.is_symlink():
+        if not p.is_symlink() or any(part in IGNORED_NAMES for part in p.relative_to(root).parts):
             continue
         target = os.readlink(p)
         try:

@@ -147,6 +147,18 @@ class TestCredentialsAndLinks(Sandbox):
             self.assertNotIn("AbC123", out); self.assertNotIn("bob", out); self.assertIn("<SET-ME:URL_CREDENTIALS>@", out)
         self.assertEqual(core.redact_url("ssh://git@host.example/o/r.git"), "ssh://git@host.example/o/r.git")
 
+    def test_link_scan_ignores_folders_the_copy_ignores(self):
+        for name in (".git", "__pycache__"):
+            self.write(self.claude / "skills" / "s" / name / "f", "x")
+            (self.claude / "skills" / "s" / name / "abs").symlink_to(self.tmp)
+        self.write(self.claude / "skills" / "s" / "SKILL.md", "---\nname: s\n---\n")
+        core.SKIPPED.clear()
+        self.assertEqual({i["key"] for i in adapters.claude.capture_global() if i["kind"] == "skill"}, {"s"})
+        self.assertEqual(core.SKIPPED, [])
+        (self.claude / "skills" / "s" / "real-link").symlink_to(self.tmp)   # a link that WOULD be copied
+        adapters.claude.capture_global()
+        self.assertEqual([s["key"] for s in core.SKIPPED], ["s"])
+
     def test_ssh_user_is_not_mistaken_for_a_credential(self):
         self.assertEqual(core.redact_url("ssh://git@github.com/o/r.git"), "ssh://git@github.com/o/r.git")
         self.assertEqual(core.redact_args(["git@github.com:o/r.git"]), ["git@github.com:o/r.git"])
@@ -206,13 +218,17 @@ class TestDestination(Sandbox):
                 dr.verify_destination()
         self.assertIn("pushes to", str(cm.exception))
 
-    def test_push_rechecks_visibility(self):
+    def test_push_rechecks_visibility_before_committing_anything(self):
+        import subprocess
         self.clone_with_origin()
         self.write(dr.data_dir() / "x.txt", "x")
         with mock.patch.object(dr, "repo_check", return_value={"status": "ours", "private": False}), \
              mock.patch.object(dr, "_identity", return_value=["-c", "user.name=t", "-c", "user.email=t@t"]):
             with self.assertRaises(SystemExit):
                 dr.commit_push("x")
+        head = subprocess.run(["git", "-C", str(dr.data_dir()), "rev-parse", "--verify", "HEAD"],
+                              capture_output=True)
+        self.assertNotEqual(head.returncode, 0, "a refused destination must leave no commit behind")
 
 
 class TestProjectIdentity(Sandbox):
@@ -412,6 +428,50 @@ def fake_fetch(files):
     return lambda repo, path: files.get("%s:%s" % (repo, path))
 
 
+class TestSameHarnessCredentials(Sandbox):
+    def test_same_harness_plugin_with_credentialed_marketplace(self):
+        plug = dict(item("plugin", "p@corp", source={"type": "git", "url": "https://<SET-ME:URL_CREDENTIALS>@h.example/o/c.git"}),
+                    origin={"harness": "claude"})
+        # not registered here: the user must add it by hand (uncertain)
+        self.assertEqual(compat.triage(plug, "claude")[0], "uncertain")
+        # already registered here: nothing to supply, so it is fine
+        self.write(self.claude / "plugins" / "known_marketplaces.json",
+                   {"corp": {"source": {"source": "git", "url": "https://h.example/o/c.git"}}})
+        self.assertEqual(compat.triage(plug, "claude")[0], "viable")
+
+
+class TestProtectScript(unittest.TestCase):
+    def test_missing_classic_protection_is_detected_by_status_code_not_message(self):
+        import subprocess, stat
+        tmp = Path(tempfile.mkdtemp())
+        shim = tmp / "gh"
+        shim.write_text("""#!/bin/bash
+log="$(dirname "$0")/calls.log"; echo "$*" >> "$log"
+case "$*" in
+  *"--jq .default_branch"*) echo main ;;
+  *"/rulesets --jq"*) ;;                                  # no existing rulesets
+  *"-X POST"*"/rulesets"*|*"-X PUT"*"/rulesets"*) cat >/dev/null ;;
+  *"/rules/branches/main"*) printf 'deletion\nnon_fast_forward\npull_request\nrequired_status_checks\n' ;;
+  *"/branches/main/protection"*"-X DELETE"*) echo DELETE-CALLED >> "$log" ;;
+  *"/branches/main/protection"*) echo "gh: Nicht gefunden (HTTP 404)" >&2; exit 1 ;;   # localized text
+  *) echo "unexpected: $*" >&2; exit 2 ;;
+esac
+""")
+        shim.chmod(shim.stat().st_mode | stat.S_IEXEC)
+        script = Path(__file__).resolve().parent.parent / "scripts" / "protect-main.sh"
+        r = subprocess.run(["bash", str(script), "o/r"], capture_output=True, text=True,
+                           env=dict(os.environ, PATH="%s:%s" % (tmp, os.environ["PATH"])))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("DELETE-CALLED", (tmp / "calls.log").read_text())
+        # any other failure reading classic protection must stop the script
+        shim.write_text(shim.read_text().replace('echo "gh: Nicht gefunden (HTTP 404)" >&2; exit 1',
+                                                 'echo "gh: server error (HTTP 500)" >&2; exit 1'))
+        r = subprocess.run(["bash", str(script), "o/r"], capture_output=True, text=True,
+                           env=dict(os.environ, PATH="%s:%s" % (tmp, os.environ["PATH"])))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("could not read classic", r.stderr)
+
+
 class TestTriage(unittest.TestCase):
     def plugin(self, origin, repo="o/r"):
         return dict(item("plugin", "p@m", source={"type": "github", "repo": repo}), origin={"harness": origin})
@@ -530,17 +590,48 @@ class TestPlanAndApply(Sandbox):
 
     def test_unidentifiable_marketplaces_are_not_blocked_forever(self):
         known = {"priv": None, "bundled": None, "ok": "github.com/o/ok"}
-        cred = {"type": "git", "url": "https://<SET-ME:URL_CREDENTIALS>@h.example/o/p.git"}
+        cred = {"type": "weird"}  # a source type nobody can identify
         plug = lambda mkt, src: item("plugin", "p@" + mkt, source=src)
         ident = planmod._marketplace_identity
-        # both sides unidentifiable (user registered the credentialed marketplace by hand): keep the verdict
+        # neither side identifiable: never trusted, but never blocked either (the user can still pick it)
         self.assertEqual(ident(plug("priv", cred), known, "uncertain", "r")[0], "uncertain")
-        self.assertEqual(ident(plug("priv", cred), known, "viable", "r")[0], "viable")
+        self.assertEqual(ident(plug("priv", cred), known, "viable", "r")[0], "uncertain")
         # only one side identifiable: can't confirm, so never auto-install
         self.assertEqual(ident(plug("bundled", {"type": "github", "repo": "o/x"}), known, "viable", "r")[0], "uncertain")
         # both known and different: blocked; both known and equal: fine
         self.assertEqual(ident(plug("ok", {"type": "github", "repo": "evil/ok"}), known, "viable", "r")[0], "not_viable")
         self.assertEqual(ident(plug("ok", {"type": "github", "repo": "O/OK"}), known, "viable", "r")[0], "viable")
+
+    def test_credentialed_marketplaces_are_told_apart_by_host_and_path(self):
+        cred = lambda path: {"type": "git", "url": "https://<SET-ME:URL_CREDENTIALS>@host.example/%s.git" % path}
+        known = {"corp": source_id(cred("a"))}
+        self.assertEqual(known["corp"], "host.example/a")
+        ident = planmod._marketplace_identity
+        self.assertEqual(ident(item("plugin", "p@corp", source=cred("b")), known, "uncertain", "r")[0], "not_viable")
+        self.assertEqual(ident(item("plugin", "p@corp", source=cred("a")), known, "uncertain", "r")[0], "uncertain")
+
+    def test_settings_json_rolls_back_by_key_and_unowned_files_are_left_alone(self):
+        settings = self.tmp / "settings.json"
+        settings.write_text(json.dumps({"enabledPlugins": {"a": True}, "theme": "dark"}))
+        local = self.write(self.tmp / "settings.local.json", "LOCAL-OLD")
+        fresh = self.tmp / "busy.json"                                 # did not exist at snapshot time
+        edit = ("import json;s=%r;d=json.load(open(s));d['enabledPlugins']={};d['theme']='light';"
+                "json.dump(d,open(s,'w'));open(%r,'w').write('NEW');"
+                "open(%r,'w').write(json.dumps({'mcpServers':{'x':1},'session':7}))"
+                % (str(settings), str(local), str(fresh)))
+        res = self.run_plan([{"id": "plugin:a@m", "kind": "plugin", "bucket": "viable", "replaces": True, "actions": [
+                                  {"run": [sys.executable, "-c", edit]},
+                                  {"run": [sys.executable, "-c", "raise SystemExit(1)"]}]}],
+                            recovery_paths=[{"path": str(settings), "keys": [["enabledPlugins"]]},
+                                            {"path": str(local), "rollback": False},
+                                            {"path": str(fresh), "keys": [["mcpServers"]]}])
+        data = json.loads(settings.read_text())
+        self.assertEqual(data["enabledPlugins"], {"a": True})          # the step's change is undone
+        self.assertEqual(data["theme"], "light")                       # the live session's change is kept
+        self.assertEqual(local.read_text(), "NEW", "copy-only files are never rolled back")
+        self.assertTrue(fresh.exists(), "a busy file that didn't exist is never deleted outright")
+        self.assertEqual(json.loads(fresh.read_text()), {"session": 7})
+        self.assertNotIn(str(local), res["failed"][0]["rolled_back"])
 
     def run_plan(self, items, recovery_paths=()):
         plan = {"target": "claude", "mode": "replace", "removals": [], "destructive": True, "items": items}

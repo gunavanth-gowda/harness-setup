@@ -148,10 +148,12 @@ def triage(it, target, project=False, cache=None, fetch=gh_fetch):
         if source.get("type") == "local" and it["key"].split("@", 1)[1] not in adapter.known_marketplaces():
             return UNCERTAIN, "local marketplace folder from another machine; may not exist here", None
         missing = needs_secrets(it)
+        if same:
+            if missing and it["key"].split("@", 1)[1] not in adapter.known_marketplaces():
+                return UNCERTAIN, "marketplace URL carries credentials (%s); add it here by hand" % ", ".join(missing), None
+            return VIABLE, "same harness", None  # an already-registered marketplace needs no credentials from us
         if missing:
             return UNCERTAIN, "marketplace URL carries credentials (%s); add it here by hand" % ", ".join(missing), None
-        if same:
-            return VIABLE, "same harness", None
         # A cached verdict only counts for this plugin from this exact source, ref and version.
         cached = (cache or {}).get(it_cache_key(it))
         if cached and cached.get("version") == it.get("version") and fresh(cached):

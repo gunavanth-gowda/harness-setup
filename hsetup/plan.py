@@ -139,10 +139,10 @@ def _marketplace_identity(it, known, bucket, reason):
     if incoming and local_id and incoming != local_id:
         return compat.NOT_VIABLE, ("marketplace %r is already registered here from %s, not %s; "
                                    "remove or rename it first" % (mkt, local_id, incoming))
-    if bool(incoming) != bool(local_id) and bucket == compat.VIABLE:
+    if not (incoming and local_id) and bucket == compat.VIABLE:  # at least one side can't be identified
         return compat.UNCERTAIN, ("can't confirm marketplace %r here is the same source as the one "
                                   "this plugin came from" % mkt)
-    return bucket, reason  # both known and equal, or both unidentifiable (e.g. a credentialed URL)
+    return bucket, reason
 
 
 def _entry(it, bucket, reason, evidence=None):
@@ -270,7 +270,7 @@ def _nested(data, keys):
 
 def _restore_keys(backup, path, keys_list):
     """Put back only the named (nested) keys of a JSON file, leaving everything else as it is now."""
-    before, now_ = load_json(backup), load_json(path)
+    before, now_ = (load_json(backup) if backup else {}), load_json(path)
     for keys in keys_list:
         src, found = _nested(before, keys)
         had = found and keys[-1] in src
@@ -329,8 +329,12 @@ def execute(run_dir, uncertain=(), backup=None, root=None, recovery_paths=()):
     destructive = [s for s in steps if s[2] == "removed" or (s[3] or {}).get("replaces")]
     results = {"started": now(), "removed": [], "installed": [], "failed": [], "backup": None,
                "recovery": None}
-    partial = {r["path"]: r["keys"] for r in recovery_paths if isinstance(r, dict)}
-    recovery_paths = [r["path"] if isinstance(r, dict) else r for r in recovery_paths]
+    # recovery_paths entries: a path (restored whole on rollback), or {"path", "keys"?, "rollback"?}:
+    # `keys` = restore only those (nested) JSON keys, `rollback: False` = copy for recovery only
+    entries = [r if isinstance(r, dict) else {"path": r} for r in recovery_paths]
+    partial = {r["path"]: r["keys"] for r in entries if r.get("keys")}
+    no_rollback = {r["path"] for r in entries if r.get("rollback") is False}
+    recovery_paths = [r["path"] for r in entries]
     if destructive:
         if backup is None:
             raise SystemExit("this plan deletes or overwrites local setup; a backup step is required first")
@@ -352,7 +356,7 @@ def execute(run_dir, uncertain=(), backup=None, root=None, recovery_paths=()):
                 # snapshot right before THIS step, so a rollback never undoes an earlier step
                 paths = [p for a in acts for p in action_paths(a)]
                 if any("run" in a for a in acts):  # plugin/MCP commands edit these config files
-                    paths += list(recovery_paths)
+                    paths += [r for r in recovery_paths if r not in no_rollback]
                 step_manifest = _snapshot(run_dir / "steps" / str(n), paths)
             for act in acts:
                 _do(act)
@@ -367,8 +371,8 @@ def execute(run_dir, uncertain=(), backup=None, root=None, recovery_paths=()):
                 restored, errors = [], []
                 for path in step_manifest:  # a failing rollback must not abort the rest of the run
                     try:
-                        if path in partial and step_manifest[path]["existed"]:
-                            _restore_keys(step_manifest[path]["backup"], path, partial[path])
+                        if path in partial:  # a busy file is never replaced or deleted, only its keys
+                            _restore_keys(step_manifest[path].get("backup"), path, partial[path])
                         else:
                             _restore(step_manifest, path)
                         restored.append(path)

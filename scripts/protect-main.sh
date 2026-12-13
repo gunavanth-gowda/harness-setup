@@ -75,17 +75,25 @@ upsert main-pr-review "$PR_REVIEW"
 verify_rules
 
 # The rulesets replace the old classic rule. Layering would make the stricter one block the owner.
-# Only "there was none" is an acceptable failure here.
-if out=$(gh api -X DELETE "repos/$repo/branches/$branch/protection" 2>&1); then
+has_classic() {  # prints yes|no; any failure other than HTTP 404 (nothing there) is an error
+  local out
+  if out=$(gh api "repos/$repo/branches/$branch/protection" 2>&1 >/dev/null); then echo yes
+  else
+    case "$out" in
+      *"HTTP 404"*) echo no ;;   # the status code, not gh's (translatable) message text
+      *) echo "could not read classic branch protection: $out" >&2; exit 1 ;;
+    esac
+  fi
+}
+# plain assignments, so a failure inside has_classic stops the script (set -e ignores `$(...)` inside tests)
+classic=$(has_classic)
+if [ "$classic" = yes ]; then
+  gh api -X DELETE "repos/$repo/branches/$branch/protection" >/dev/null
   echo "removed the old classic branch protection"
-else
-  case "$out" in
-    *"Branch not protected"*) ;;
-    *) echo "could not remove classic branch protection: $out" >&2; exit 1 ;;
-  esac
-fi
-if gh api "repos/$repo/branches/$branch/protection" >/dev/null 2>&1; then
-  echo "classic branch protection is still active and may block the owner" >&2; exit 1
+  classic=$(has_classic)
+  if [ "$classic" = yes ]; then
+    echo "classic branch protection is still active and may block the owner" >&2; exit 1
+  fi
 fi
 
 verify_rules
