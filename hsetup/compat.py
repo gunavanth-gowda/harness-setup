@@ -5,15 +5,18 @@ Order: harness kind limits -> same-harness -> cached verdict -> deterministic re
 Documentation reading for 'uncertain' plugins is done by the agent (skills/restore) and
 recorded with `hsetup verdict`, which lands in the same cache.
 """
+import calendar
 import json
 import re
 import subprocess
+import time
 from pathlib import Path
 
 from . import adapters
 from .core import it_cache_key, needs_secrets
 
 VIABLE, UNCERTAIN, NOT_VIABLE = "viable", "uncertain", "not_viable"
+CACHE_MAX_AGE_DAYS = 30  # a verdict is a snapshot of upstream; re-check it periodically
 MANIFEST = {"claude": ".claude-plugin/plugin.json", "codex": ".codex-plugin/plugin.json"}
 MARKETPLACES = {"claude": [".claude-plugin/marketplace.json"],
                 # Codex reads its own marketplace file and also Claude-format marketplaces.
@@ -88,6 +91,15 @@ def check_plugin(it, target, fetch=gh_fetch):
     return UNCERTAIN, "no %s manifest found in %s; check its README" % (target, repo), None
 
 
+def fresh(cached, now=None):
+    """True if a cached verdict is younger than CACHE_MAX_AGE_DAYS. Missing/unreadable dates = stale."""
+    try:
+        checked = calendar.timegm(time.strptime(cached["checked_at"], "%Y-%m-%dT%H:%M:%SZ"))
+    except (KeyError, TypeError, ValueError):
+        return False
+    return (now if now is not None else time.time()) - checked < CACHE_MAX_AGE_DAYS * 86400
+
+
 def _skill_text(it):
     f = it.get("_files")
     p = Path(f) / "SKILL.md" if f else None
@@ -142,7 +154,7 @@ def triage(it, target, project=False, cache=None, fetch=gh_fetch):
             return VIABLE, "same harness", None
         # A cached verdict only counts for this plugin from this exact source, ref and version.
         cached = (cache or {}).get(it_cache_key(it))
-        if cached and cached.get("version") == it.get("version"):
+        if cached and cached.get("version") == it.get("version") and fresh(cached):
             return cached["verdict"], cached["reason"] + " (cached)", cached.get("evidence")
         return check_plugin(it, target, fetch)
     return UNCERTAIN, "no rule for %s" % kind, None

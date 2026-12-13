@@ -354,14 +354,29 @@ class TestTriage(unittest.TestCase):
 
     def test_cache_beats_network(self):
         plug = self.plugin("claude")
-        cache = {it_cache_key(plug): {"verdict": "viable", "reason": "docs say so", "version": None}}
+        cache = {it_cache_key(plug): {"verdict": "viable", "reason": "docs say so", "version": None,
+                                      "checked_at": core.now()}}
         bucket, reason, _ = compat.triage(plug, "codex", cache=cache,
                                           fetch=lambda *a: self.fail("network used"))
         self.assertEqual((bucket, reason), ("viable", "docs say so (cached)"))
 
+    def test_cached_verdicts_expire_after_30_days(self):
+        import time
+        plug = self.plugin("claude")
+        stamp = lambda days: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - days * 86400))
+        entry = lambda **kw: {it_cache_key(plug): dict({"verdict": "viable", "reason": "r", "version": None}, **kw)}
+        calls = []
+        compat.triage(plug, "codex", cache=entry(checked_at=stamp(29)), fetch=lambda *a: calls.append(a))
+        self.assertEqual(calls, [], "29-day-old verdict is still trusted")
+        for stale in (entry(checked_at=stamp(31)), entry(), entry(checked_at="garbage")):
+            compat.triage(plug, "codex", cache=stale, fetch=lambda *a: calls.append(a))
+            self.assertTrue(calls, "old, undated or unreadable verdicts must be re-checked")
+            calls.clear()
+
     def test_cached_verdict_does_not_transfer_to_another_source_or_version(self):
         approved = self.plugin("claude", repo="good/repo")
-        cache = {it_cache_key(approved): {"verdict": "viable", "reason": "ok", "version": "1"}}
+        cache = {it_cache_key(approved): {"verdict": "viable", "reason": "ok", "version": "1",
+                                          "checked_at": core.now()}}
         lookalike = self.plugin("claude", repo="evil/repo")          # same plugin@marketplace name
         calls = []
         compat.triage(lookalike, "codex", cache=cache, fetch=lambda *a: calls.append(a))
