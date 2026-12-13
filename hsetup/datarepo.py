@@ -229,13 +229,14 @@ def write_capture(root, machine, harness, global_items, projects=None, kinds=Non
     covered = sorted(set(kinds) if kinds is not None else {i["kind"] for i in global_items})
     meta = {"harness": harness, "machine": machine["machine_id"], "captured_at": now(),
             "kinds": covered}
-    _write_items(base / "global", global_items, meta)
     index = load_json(root / "projects.json")
-    for key, proj in (projects or {}).items():
+    for key, proj in (projects or {}).items():  # check everything first so a refusal writes nothing
         known = index.get(key)
         if known and known.get("remote") != proj.get("remote"):
             raise SystemExit("project key %s already belongs to a different project (%s vs %s); "
                              "refusing to overwrite it" % (key, known.get("remote"), proj.get("remote")))
+    _write_items(base / "global", global_items, meta)
+    for key, proj in (projects or {}).items():
         _write_items(base / "projects" / key, proj["items"], dict(meta, project=key))
         index[key] = {"name": proj["name"], "remote": proj.get("remote")}
         if not proj.get("remote"):
@@ -295,7 +296,7 @@ def load_meta(root, machine, harness, project=None):
 
 def project_captures(root, key):
     """Every (machine, harness) that has a capture for this project key."""
-    return [(p.parents[2].name, p.parents[1].name)
+    return [(p.parents[3].name, p.parents[2].name)  # machines/<m>/<h>/projects/<key>/inventory.json
             for p in sorted(Path(root).glob("machines/*/*/projects/%s/inventory.json" % key))]
 
 

@@ -57,6 +57,7 @@ def redact_values(mapping):
     return {k: placeholder(k) for k in mapping}
 
 
+SAFE_USERS = ("git", "ssh", "hg", "svn")  # public login names that carry no secret
 SECRET_WORDS = ("key", "token", "secret", "password", "passwd", "auth", "credential", "bearer")
 TOKEN_RE = re.compile(r"^(sk-|sk_|ghp_|gho_|ghs_|github_pat_|xox[abpr]-|glpat-|AKIA|AIza)")
 
@@ -102,7 +103,7 @@ def redact_url(url):
     netloc = parts.netloc
     if "@" in netloc:
         userinfo, host = netloc.rsplit("@", 1)
-        if ":" in userinfo or TOKEN_RE.match(userinfo):  # user:password or a bare token
+        if userinfo not in SAFE_USERS:  # user:password, a bare token, or any other login
             netloc = placeholder("URL_CREDENTIALS") + "@" + host
     return urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
 

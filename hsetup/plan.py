@@ -134,18 +134,21 @@ def _marketplace_identity(it, known, bucket, reason):
     if mkt not in known or src.get("type") == "local":
         return bucket, reason
     incoming, local_id = source_id(src), known[mkt]
-    if incoming is None or local_id is None or incoming != local_id:
+    if incoming and local_id and incoming != local_id:
         return compat.NOT_VIABLE, ("marketplace %r is already registered here from %s, not %s; "
-                                   "remove or rename it first" % (mkt, local_id or "an unknown source",
-                                                                   incoming or "an unknown source"))
-    return bucket, reason
+                                   "remove or rename it first" % (mkt, local_id, incoming))
+    if bool(incoming) != bool(local_id) and bucket == compat.VIABLE:
+        return compat.UNCERTAIN, ("can't confirm marketplace %r here is the same source as the one "
+                                  "this plugin came from" % mkt)
+    return bucket, reason  # both known and equal, or both unidentifiable (e.g. a credentialed URL)
 
 
 def _entry(it, bucket, reason, evidence=None):
     src = it.get("source") or {}
     return {"id": item_id(it), "kind": it["kind"], "key": it["key"], "bucket": bucket,
             "reason": reason, "evidence": evidence, "origin": it.get("origin"), "actions": [],
-            "source_id": source_id(src), "ref": src.get("ref"), "cache_key": it_cache_key(it)}
+            "source_id": source_id(src), "ref": src.get("ref"), "cache_key": it_cache_key(it),
+            "version": it.get("version")}
 
 
 def write_run(plan):
@@ -214,10 +217,10 @@ def action_paths(act):
     return [act["dst"]] if "copy_dir" in act else []
 
 
-def _snapshot(run_dir, paths):
-    """Copy every existing target aside BEFORE anything is changed, and verify the copies.
-    Returns {path: {"existed", "is_dir", "backup"}}; raises (nothing changed yet) if a copy fails."""
-    rec = Path(run_dir) / "recovery"
+def _snapshot(rec, paths):
+    """Copy every existing target into `rec` BEFORE it is changed, and verify the copies.
+    Returns {path: {"existed", "is_dir", "backup"}}; raises RuntimeError if a copy fails."""
+    rec = Path(rec)
     manifest = {}
     for i, p in enumerate(sorted(set(paths))):
         src = Path(p)
@@ -228,9 +231,9 @@ def _snapshot(run_dir, paths):
             try:
                 shutil.copytree(src, dst, symlinks=True) if entry["is_dir"] else shutil.copy2(src, dst, follow_symlinks=False)
             except OSError as exc:
-                raise SystemExit("could not make a recovery copy of %s (%s); nothing was changed" % (p, exc))
+                raise RuntimeError("could not make a recovery copy of %s (%s)" % (p, exc))
             if not (dst.exists() or dst.is_symlink()):
-                raise SystemExit("recovery copy of %s is missing; nothing was changed" % p)
+                raise RuntimeError("recovery copy of %s is missing" % p)
             entry["backup"] = str(dst)
         manifest[p] = entry
     dump_json(rec / "manifest.json", manifest)
@@ -298,30 +301,43 @@ def execute(run_dir, uncertain=(), backup=None, root=None, recovery_paths=()):
     destructive = [s for s in steps if s[2] == "removed" or (s[3] or {}).get("replaces")]
     results = {"started": now(), "removed": [], "installed": [], "failed": [], "backup": None,
                "recovery": None}
-    manifest = {}
     if destructive:
         if backup is None:
             raise SystemExit("this plan deletes or overwrites local setup; a backup step is required first")
         results["backup"] = backup()
         paths = [p for _, acts, _, _ in destructive for a in acts for p in action_paths(a)]
-        manifest = _snapshot(run_dir, paths + list(recovery_paths))
+        try:  # the user's safety net: the state before this run touched anything
+            _snapshot(run_dir / "recovery", paths + list(recovery_paths))
+        except RuntimeError as exc:
+            raise SystemExit("%s; nothing was changed" % exc)
         results["recovery"] = str(run_dir / "recovery")
     destructive_ids = {s[0] for s in destructive}
-    for key, acts, ok_list, entry in steps:
+    for n, (key, acts, ok_list, entry) in enumerate(steps):
+        step_manifest = None
         try:
             for act in acts:  # validate before deleting anything
                 if "copy_dir" in act and not Path(act["copy_dir"]).is_dir():
                     raise RuntimeError("source files are missing: %s" % act["copy_dir"])
+            if key in destructive_ids:
+                # snapshot right before THIS step, so a rollback never undoes an earlier step
+                paths = [p for a in acts for p in action_paths(a)]
+                if any("run" in a for a in acts):  # plugin/MCP commands edit these config files
+                    paths += list(recovery_paths)
+                step_manifest = _snapshot(run_dir / "steps" / str(n), paths)
             for act in acts:
                 _do(act)
             results[ok_list].append(key)
             if entry and entry["bucket"] == "uncertain" and root and entry["kind"] == "plugin":
                 compat_record(root, plan["target"], entry.get("cache_key") or key, "viable",
-                              "installed fine (observed)", {"url": None, "quote": "observed on %s" % now()})
+                              "installed fine (observed)", {"url": None, "quote": "observed on %s" % now()},
+                              entry.get("version"))
         except Exception as exc:  # keep going; report every failure at the end
             failure = {"id": key, "error": str(exc)}
-            if key in destructive_ids:
-                failure["rolled_back"] = [p for a in acts for p in action_paths(a) if _restore(manifest, p)]
+            if step_manifest:
+                failure["rolled_back"] = [p for p in step_manifest if _restore(step_manifest, p)]
+                if any("run" in a for a in acts):
+                    failure["note"] = ("config files were restored, but files a plugin uninstall already "
+                                       "deleted are not; reinstall it, or see %s" % (run_dir / "recovery"))
             results["failed"].append(failure)
     results["finished"] = now()
     dump_json(run_dir / "results.json", results)

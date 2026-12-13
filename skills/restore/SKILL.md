@@ -57,10 +57,12 @@ It prints `run_dir`, counts per bucket, and the uncertain items. Buckets:
 For each uncertain **plugin** (skip if there are none): find its repository from the plan's
 evidence or the marketplace, read its README/docs (`gh api repos/<o>/<r>/readme -H "Accept: application/vnd.github.raw"`
 or a web fetch), and look for an explicit statement about this harness.
-- Explicitly supported -> `hsetup verdict --harness <h> --item <id> --source-id <source_id> [--ref <ref>] --verdict viable --reason "README says it supports <harness>" --url <url> --quote "<exact sentence>"`
+- Explicitly supported -> `hsetup verdict --harness <h> --item <id> --source-id <source_id> [--ref <ref>] [--version <version>] --verdict viable --reason "README says it supports <harness>" --url <url> --quote "<exact sentence>"`
 - Explicitly not supported -> same with `--verdict not_viable`
-- `source_id` / `ref` come from the plan's uncertain list. A verdict is bound to that exact
-  marketplace source, so it never carries over to a same-named plugin from somewhere else.
+- `source_id` / `ref` / `version` come from the plan's uncertain list; pass them verbatim
+  (`source_id` is `?` when the source can't be identified; `version` may be null: omit the flag then).
+  A verdict is bound to that exact marketplace source and version, so it never carries over to a
+  same-named plugin from somewhere else.
 - Nothing explicit -> leave it uncertain. **Never invent or paraphrase a quote**; it must be verbatim.
 
 If you recorded any verdicts, re-run the same `hsetup plan` command (verdicts are cached and shared

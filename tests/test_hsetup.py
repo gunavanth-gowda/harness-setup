@@ -140,6 +140,13 @@ class TestCredentialsAndLinks(Sandbox):
             self.assertNotIn(secret, blob)
         self.assertIn("host.example/o/m.git", blob)
 
+    def test_any_url_login_is_redacted_except_ssh_style_users(self):
+        for url in ("https://AbC123xyz789OpaqueToken@host.example/mcp", "https://bob@host.example/mcp",
+                    "https://bob:pw@host.example/mcp"):
+            out = core.redact_url(url)
+            self.assertNotIn("AbC123", out); self.assertNotIn("bob", out); self.assertIn("<SET-ME:URL_CREDENTIALS>@", out)
+        self.assertEqual(core.redact_url("ssh://git@host.example/o/r.git"), "ssh://git@host.example/o/r.git")
+
     def test_ssh_user_is_not_mistaken_for_a_credential(self):
         self.assertEqual(core.redact_url("ssh://git@github.com/o/r.git"), "ssh://git@github.com/o/r.git")
         self.assertEqual(core.redact_args(["git@github.com:o/r.git"]), ["git@github.com:o/r.git"])
@@ -237,6 +244,35 @@ class TestProjectIdentity(Sandbox):
         keys = [x["key"] for x in adapters.claude.project_candidates()]
         self.assertEqual(len(keys), 2)
         self.assertEqual(len(set(keys)), 2)
+
+    def test_project_captures_reports_machine_and_harness(self):
+        it_ = item("instructions", "CLAUDE.local.md", payload={"text": "x"})
+        for machine, harness in (("m-1", "claude"), ("m-2", "codex")):
+            dr.write_capture(self.root, {"machine_id": machine}, harness, [],
+                             {"k1": {"name": "app", "remote": "github.com/o/app", "items": [it_]}})
+        self.assertEqual(dr.project_captures(self.root, "k1"), [("m-1", "claude"), ("m-2", "codex")])
+        self.assertEqual(dr.project_index(self.root)["k1"]["captures"], ["m-1/claude", "m-2/codex"])
+
+    def test_restore_finds_a_new_format_capture_even_when_a_legacy_one_exists(self):
+        from hsetup import cli
+        root = dr.data_dir()
+        it_ = item("instructions", "CLAUDE.local.md", payload={"text": "x"})
+        repo = self.repo("r", "https://github.com/o/r.git")
+        new_key = project_key("https://github.com/o/r.git", "r")
+        dr.write_capture(root, {"machine_id": "m-1"}, "claude", [],
+                         {new_key: {"name": "r", "remote": "github.com/o/r", "items": [it_]},
+                          "github.com__o__r": {"name": "r", "remote": "github.com/o/r", "items": [it_]}})
+        self.assertEqual(cli.resolve_project_key(str(repo), None, [("m-1", "claude")]), new_key)
+
+    def test_a_refused_project_key_writes_nothing(self):
+        it_ = item("instructions", "CLAUDE.local.md", payload={"text": "x"})
+        dr.write_capture(self.root, {"machine_id": "m-1"}, "claude", [],
+                         {"k": {"name": "n", "remote": "github.com/o/a", "items": [it_]}})
+        with self.assertRaises(SystemExit):
+            dr.write_capture(self.root, {"machine_id": "m-2"}, "claude", [it_],
+                             {"ok": {"name": "x", "remote": "github.com/o/x", "items": [it_]},
+                              "k": {"name": "n", "remote": "github.com/o/b", "items": [it_]}})
+        self.assertFalse((self.root / "machines" / "m-2").exists(), "a refused backup must write nothing")
 
     def test_index_refuses_to_reassign_a_key_to_another_remote(self):
         item_ = item("instructions", "CLAUDE.local.md", payload={"text": "x"})
@@ -450,6 +486,77 @@ class TestPlanAndApply(Sandbox):
         removed = {r["kind"] for r in p["removals"]}
         self.assertFalse(removed & {"setting", "hook", "permission", "memory"}, removed)
         self.assertIn("skill", removed)
+
+    def test_unidentifiable_marketplaces_are_not_blocked_forever(self):
+        known = {"priv": None, "bundled": None, "ok": "github.com/o/ok"}
+        cred = {"type": "git", "url": "https://<SET-ME:URL_CREDENTIALS>@h.example/o/p.git"}
+        plug = lambda mkt, src: item("plugin", "p@" + mkt, source=src)
+        ident = planmod._marketplace_identity
+        # both sides unidentifiable (user registered the credentialed marketplace by hand): keep the verdict
+        self.assertEqual(ident(plug("priv", cred), known, "uncertain", "r")[0], "uncertain")
+        self.assertEqual(ident(plug("priv", cred), known, "viable", "r")[0], "viable")
+        # only one side identifiable: can't confirm, so never auto-install
+        self.assertEqual(ident(plug("bundled", {"type": "github", "repo": "o/x"}), known, "viable", "r")[0], "uncertain")
+        # both known and different: blocked; both known and equal: fine
+        self.assertEqual(ident(plug("ok", {"type": "github", "repo": "evil/ok"}), known, "viable", "r")[0], "not_viable")
+        self.assertEqual(ident(plug("ok", {"type": "github", "repo": "O/OK"}), known, "viable", "r")[0], "viable")
+
+    def run_plan(self, items, recovery_paths=()):
+        plan = {"target": "claude", "mode": "replace", "removals": [], "destructive": True, "items": items}
+        run = self.tmp / ("run-%d" % len(list(self.tmp.glob("run-*"))))
+        dump_json(run / "plan.json", plan)
+        return planmod.execute(run, backup=lambda: "ok", recovery_paths=recovery_paths)
+
+    def test_failed_command_step_gets_its_config_files_restored(self):
+        cfg = self.write(self.tmp / "config.json", "OLD")
+        edit = [sys.executable, "-c", "open(%r,'w').write('NEW')" % str(cfg)]   # e.g. `plugin uninstall`
+        fail = [sys.executable, "-c", "raise SystemExit(1)"]                      # e.g. `plugin install`
+        res = self.run_plan([{"id": "plugin:x@m", "kind": "plugin", "bucket": "viable", "replaces": True,
+                              "actions": [{"run": edit}, {"run": fail}]}], recovery_paths=[str(cfg)])
+        self.assertEqual(cfg.read_text(), "OLD")
+        self.assertEqual(res["failed"][0]["rolled_back"], [str(cfg)])
+        self.assertIn("uninstall already deleted", res["failed"][0]["note"])
+
+    def test_rollback_does_not_undo_an_earlier_successful_step(self):
+        f = self.tmp / "settings.json"; f.write_text("{}")
+        step = lambda i, k, acts: {"id": i, "kind": "setting", "bucket": "viable", "replaces": True, "actions": acts}
+        res = self.run_plan([
+            step("a", "a", [{"json_set": str(f), "key": "a", "value": 1}]),
+            step("b", "b", [{"json_set": str(f), "key": "b", "value": 2},
+                            {"run": [sys.executable, "-c", "raise SystemExit(1)"]}])])
+        self.assertEqual(json.loads(f.read_text()), {"a": 1}, "A stays applied, B is rolled back")
+        self.assertEqual(res["installed"], ["a"])
+        self.assertEqual([x["id"] for x in res["failed"]], ["b"])
+
+    def test_verdicts_are_recorded_for_the_plugin_version_that_was_installed(self):
+        entry = {"id": "plugin:p@m", "kind": "plugin", "bucket": "uncertain", "actions": [], "version": "1.2.0",
+                 "cache_key": "plugin:p@m|github.com/o/r|"}
+        plan = {"target": "claude", "mode": "add", "removals": [], "items": [entry]}
+        run = self.tmp / "run-v"; dump_json(run / "plan.json", plan)
+        planmod.execute(run, uncertain=["all"], root=self.root)
+        rec = dr.compat_load(self.root, "claude")[entry["cache_key"]]
+        self.assertEqual(rec["version"], "1.2.0")
+        # ...and the same plugin at that version is then served from the cache
+        plug = dict(item("plugin", "p@m", source={"type": "github", "repo": "o/r"}, version="1.2.0"),
+                    origin={"harness": "codex"})
+        bucket, reason, _ = compat.triage(plug, "claude", cache=dr.compat_load(self.root, "claude"),
+                                          fetch=lambda *a: self.fail("network used"))
+        self.assertEqual((bucket, reason.endswith("(cached)")), ("viable", True))
+
+    def test_verdict_command_accepts_unidentified_source_and_version(self):
+        from hsetup import cli
+        d = dr.data_dir(); d.mkdir(parents=True)
+        import subprocess
+        subprocess.run(["git", "init", "-q", str(d)], check=True)
+        self.write(d / dr.MARKER, "{}")
+        dr.save_state({"repo": "me/data"})
+        cli.main(["verdict", "--harness", "codex", "--item", "plugin:p@m", "--source-id", "?", "--version", "2",
+                  "--verdict", "viable", "--reason", "docs", "--url", "u", "--quote", "q"])
+        rec = dr.compat_load(d, "codex")
+        self.assertEqual(list(rec), ["plugin:p@m|?|"])
+        self.assertEqual(rec["plugin:p@m|?|"]["version"], "2")
+        with self.assertRaises(SystemExit):
+            cli.main(["verdict", "--harness", "codex", "--item", "plugin:p@m", "--verdict", "viable", "--reason", "x"])
 
     def conflicting_skill_plan(self):
         """Local claude has skill `hello`; the incoming (codex) capture has a different `hello`."""

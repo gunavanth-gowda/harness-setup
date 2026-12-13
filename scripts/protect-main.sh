@@ -12,7 +12,8 @@
 # Usage: scripts/protect-main.sh <owner/repo>      (needs repo admin rights via `gh auth login`)
 set -euo pipefail
 repo="${1:?usage: $0 <owner/repo>}"
-branch="${2:-main}"
+# the rulesets target the default branch, so verify exactly that branch
+branch=$(gh api "repos/$repo" --jq .default_branch)
 
 INTEGRITY=$(cat <<'JSON'
 {

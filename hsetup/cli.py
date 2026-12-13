@@ -164,7 +164,7 @@ def cmd_plan(a):
     emit({"run_dir": str(run_dir), "counts": {k: len(v) for k, v in by.items()},
           "removals": len(plan["removals"]),
           "uncertain": [{"id": e["id"], "reason": e["reason"], "origin": e["origin"],
-                         "source_id": e["source_id"], "ref": e["ref"]}
+                         "source_id": e["source_id"] or "?", "ref": e["ref"], "version": e["version"]}
                         for e in by.get("uncertain", [])]})
     print(planmod.render(plan), file=sys.stderr)
 
@@ -193,7 +193,7 @@ def cmd_verdict(a):
     require_repo()
     if a.item.startswith("plugin:") and not a.source_id:
         raise SystemExit("plugin verdicts must name the marketplace source: pass --source-id "
-                         "(and --ref) exactly as printed by `hsetup plan`")
+                         "(and --ref, --version) exactly as printed by `hsetup plan` ('?' = unidentified)")
     key = cache_key(a.item, a.source_id, a.ref) if a.source_id else a.item
     dr.compat_record(dr.data_dir(), a.harness, key, a.verdict, a.reason,
                      {"url": a.url, "quote": a.quote}, a.version)
@@ -265,7 +265,7 @@ def main(argv=None):
     s.add_argument("--harness", **H); s.add_argument("--item", required=True)
     s.add_argument("--verdict", required=True, choices=("viable", "uncertain", "not_viable"))
     s.add_argument("--reason", required=True); s.add_argument("--url"); s.add_argument("--quote")
-    s.add_argument("--version")
+    s.add_argument("--version", help="the plan's version for this plugin, if any")
     s.add_argument("--source-id", help="the plan's source_id for this plugin's marketplace")
     s.add_argument("--ref", help="the plan's ref for this plugin's marketplace, if any")
     s.set_defaults(fn=cmd_verdict)
