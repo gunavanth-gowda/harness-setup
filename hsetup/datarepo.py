@@ -7,7 +7,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from .core import dump_json, hsetup_home, item_id, load_json, now
+from .core import dump_json, hsetup_home, item_id, load_json, normalize_remote, now
 
 MARKER = "harness-setup.json"
 SCHEMA = 1
@@ -104,8 +104,32 @@ def repo_check(repo):
     return {"status": "ours" if has_marker else "foreign", "private": info.get("isPrivate")}
 
 
+def verify_destination(repo=None):
+    """Refuse to read from / write to anything but a PRIVATE repo that is really the push target.
+    Fails closed: if visibility can't be confirmed, nothing is written or pushed."""
+    repo = repo or load_state().get("repo")
+    if not repo:
+        raise SystemExit("not connected to a data repo yet")
+    info = repo_check(repo)
+    if info["status"] == "missing":
+        raise SystemExit("cannot confirm %s is private (unreachable or deleted); refusing to back up" % repo)
+    if info.get("private") is not True:
+        raise SystemExit("%s is PUBLIC; a setup repo holds personal config. Make it private "
+                         "(gh repo edit %s --visibility private) or pick another repo." % (repo, repo))
+    d = data_dir()
+    if (d / ".git").is_dir():
+        remote = normalize_remote(_out(["git", "remote", "get-url", "origin"], cwd=d))
+        if remote != "github.com/%s" % repo.lower():
+            raise SystemExit("the local data clone pushes to %r, not %s; run the setup skill again"
+                             % (remote, repo))
+
+
 def connect(repo, create=False, wipe=False):
-    status = repo_check(repo)["status"]
+    info = repo_check(repo)
+    status = info["status"]
+    if status != "missing" and info.get("private") is not True:
+        raise SystemExit("%s is PUBLIC; refusing to use it for personal config. Make it private "
+                         "(gh repo edit %s --visibility private) or pick another name." % (repo, repo))
     if status == "missing":
         if not create:
             raise SystemExit("repo %s does not exist (pass --create)" % repo)
@@ -118,6 +142,7 @@ def connect(repo, create=False, wipe=False):
         shutil.rmtree(d)
     d.parent.mkdir(parents=True, exist_ok=True)
     run(["gh", "repo", "clone", repo, str(d)])
+    verify_destination(repo)
     if status in ("missing", "empty"):
         run(["git", "checkout", "-B", "main"], cwd=d)
     if wipe:
@@ -130,6 +155,9 @@ def connect(repo, create=False, wipe=False):
             "# My harness setup\n\nPrivate backup managed by "
             "[harness-setup](https://github.com/gunavanth-gowda/harness-setup). "
             "Layout: `machines/<machine>/<harness>/{global,projects/<project>}`.\n")
+        state = load_state()
+        state["repo"] = repo
+        save_state(state)
         commit_push("harness-setup: initialise data repo")
     state = load_state()
     state["repo"] = repo
@@ -164,6 +192,8 @@ def commit_push(message, push=True):
     run(["git"] + _identity() + ["commit", "-q", "-m", message], cwd=d)
     if not push:
         return True
+    if load_state().get("repo"):
+        verify_destination()
     push = subprocess.run(["git", "push", "-q", "-u", "origin", "HEAD"], cwd=d,
                           capture_output=True, text=True)
     if push.returncode != 0:
@@ -184,17 +214,21 @@ def _write_items(dst, items, meta):
         it = dict(it)
         src = it.pop("_path", None)
         if src:
-            shutil.copytree(src, files / it["kind"] / it["key"],
+            shutil.copytree(src, files / it["kind"] / it["key"], symlinks=True,
                             ignore=shutil.ignore_patterns("__pycache__", ".DS_Store", ".git"))
         clean.append(it)
     dump_json(dst / "inventory.json", dict(meta, items=clean))
 
 
-def write_capture(root, machine, harness, global_items, projects=None):
-    """projects: {key: {"name", "remote", "items"}}. Projects not passed are kept as-is."""
+def write_capture(root, machine, harness, global_items, projects=None, kinds=None):
+    """projects: {key: {"name", "remote", "items"}}. Projects not passed are kept as-is.
+    `kinds` = the item kinds this capture covers. A restore may only treat an item as
+    deleted when the capture explicitly covered its kind; unknown coverage means no deletes."""
     root = Path(root)
     base = root / "machines" / machine["machine_id"] / harness
-    meta = {"harness": harness, "machine": machine["machine_id"], "captured_at": now()}
+    covered = sorted(set(kinds) if kinds is not None else {i["kind"] for i in global_items})
+    meta = {"harness": harness, "machine": machine["machine_id"], "captured_at": now(),
+            "kinds": covered}
     _write_items(base / "global", global_items, meta)
     index = load_json(root / "projects.json")
     for key, proj in (projects or {}).items():
@@ -239,6 +273,18 @@ def load_capture(root, machine, harness, project=None):
             it["_files"] = str(f)
         items.append(it)
     return items
+
+
+def load_meta(root, machine, harness, project=None):
+    """{"exists": bool, "kinds": set | None}  (None = legacy/unreadable inventory, coverage unknown)"""
+    base = Path(root) / "machines" / machine / harness
+    base = base / "projects" / project if project else base / "global"
+    inv = base / "inventory.json"
+    if not inv.is_file():
+        return {"exists": False, "kinds": None}
+    data = load_json(inv)
+    kinds = data.get("kinds")
+    return {"exists": bool(data), "kinds": set(kinds) if isinstance(kinds, list) else None}
 
 
 def resolve_sources(root, spec):

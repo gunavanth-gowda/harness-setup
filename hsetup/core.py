@@ -66,16 +66,21 @@ def _secretish(name):
 
 
 def redact_args(args):
-    """Hide values passed as `--api-key X`, `--token=X`, `KEY=X`, or bare known token shapes."""
+    """Hide values passed as `--api-key X`, `--token=X`, `KEY=X`, URLs with credentials,
+    or bare known token shapes."""
     out, hide = [], None
     for a in args or []:
         a = str(a)
+        head, _, value = a.partition("=")
         if hide:
             out.append(placeholder(hide))
             hide = None
-        elif "=" in a and _secretish(a.split("=", 1)[0]):
-            name = a.split("=", 1)[0]
-            out.append("%s=%s" % (name, placeholder(name.lstrip("-"))))
+        elif "://" in head:  # the argument is itself a URL
+            out.append(redact_url(a))
+        elif "=" in a and _secretish(head):
+            out.append("%s=%s" % (head, placeholder(head.lstrip("-"))))
+        elif "=" in a and "://" in value:
+            out.append("%s=%s" % (head, redact_url(value)))
         elif a.startswith("-") and _secretish(a):
             out.append(a)
             hide = a.lstrip("-")
@@ -96,12 +101,14 @@ def redact_url(url):
                        for k, v in parse_qsl(parts.query, keep_blank_values=True)], safe="<>:")
     netloc = parts.netloc
     if "@" in netloc:
-        netloc = placeholder("URL_CREDENTIALS") + "@" + netloc.rsplit("@", 1)[1]
+        userinfo, host = netloc.rsplit("@", 1)
+        if ":" in userinfo or TOKEN_RE.match(userinfo):  # user:password or a bare token
+            netloc = placeholder("URL_CREDENTIALS") + "@" + host
     return urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
 
 
 def needs_secrets(it):
-    blob = json.dumps(it.get("payload"))
+    blob = json.dumps([it.get("payload"), it.get("source")])
     return sorted({part.split(">", 1)[0] for part in blob.split("<SET-ME:")[1:]})
 
 
@@ -150,3 +157,58 @@ def git_remote(path):
         return (r.stdout.strip() or None) if r.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
         return None
+
+
+# ---------- source identity & verdict-cache keys ----------
+
+def source_id(src):
+    """Where a marketplace really comes from, comparable across harnesses
+    (Claude's github 'o/r' and Codex's 'https://github.com/o/r.git' are the same place)."""
+    if not src:
+        return None
+    kind = src.get("type")
+    if kind == "github" and src.get("repo"):
+        return normalize_remote("github.com/%s" % src["repo"])
+    if kind == "git" and src.get("url") and "<SET-ME:" not in src["url"]:
+        return normalize_remote(src["url"])
+    if kind == "local" and src.get("path"):
+        return "local:%s" % src["path"]
+    return None
+
+
+def cache_key(item_id_, sid, ref=None):
+    """A compat verdict is only valid for this item from this exact source and ref."""
+    return "%s|%s|%s" % (item_id_, sid or "?", ref or "")
+
+
+def it_cache_key(it):
+    src = it.get("source") or {}
+    return cache_key(item_id(it), source_id(src), src.get("ref"))
+
+
+# ---------- files that must not leave the item they belong to ----------
+
+SKIPPED = []  # (kind, key, reason) for things a capture refused; the CLI reports them
+
+
+def skip(kind, key, reason):
+    SKIPPED.append({"kind": kind, "key": key, "reason": reason})
+
+
+def unsafe_links(root):
+    """Symlinks under `root` that are absolute or point outside it. Copying those
+    (or restoring them elsewhere) would pull in or expose unrelated files."""
+    root = Path(root)
+    base = root.resolve()
+    bad = []
+    for p in root.rglob("*"):
+        if not p.is_symlink():
+            continue
+        target = os.readlink(p)
+        try:
+            inside = not os.path.isabs(target) and (p.parent / target).resolve().relative_to(base) is not None
+        except ValueError:
+            inside = False
+        if not inside:
+            bad.append("%s -> %s" % (p.relative_to(root).as_posix(), target))
+    return bad

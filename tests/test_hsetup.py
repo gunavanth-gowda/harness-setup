@@ -8,8 +8,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from hsetup import adapters, compat, datarepo as dr, plan as planmod  # noqa: E402
-from hsetup.core import dump_json, item, item_id, normalize_remote, project_key  # noqa: E402
+from unittest import mock  # noqa: E402
+
+from hsetup import adapters, compat, core, datarepo as dr, plan as planmod  # noqa: E402
+from hsetup.core import (dump_json, it_cache_key, item, item_id, normalize_remote,  # noqa: E402
+                         project_key, source_id)
 
 
 class Sandbox(unittest.TestCase):
@@ -112,6 +115,89 @@ class TestGit(Sandbox):
         self.assertIn("someone@users.noreply.github.com", log)
 
 
+class TestCredentialsAndLinks(Sandbox):
+    def test_marketplace_and_positional_urls_never_keep_credentials(self):
+        self.write(self.claude / "settings.json", {"enabledPlugins": {"p@m": True}})
+        self.write(self.claude / "plugins" / "known_marketplaces.json",
+                   {"m": {"source": {"source": "git", "url": "https://bob:hunter2@host.example/o/m.git"}}})
+        self.write(self.tmp / "claude.json", {"mcpServers": {"s": {
+            "command": "srv", "args": ["https://bob:hunter2@api.example/v1", "--endpoint=https://x/?api_key=k9"]}}})
+        self.write(self.codex / "config.toml", "\n".join([
+            "[marketplaces.m]", 'source_type = "git"', 'source = "https://ghp_abc123@host.example/o/m.git"',
+            '[plugins."p@m"]', "enabled = true", ""]))
+        blob = json.dumps(adapters.claude.capture_global() + adapters.codex.capture_global())
+        for secret in ("hunter2", "ghp_abc123", "k9"):
+            self.assertNotIn(secret, blob)
+        self.assertIn("host.example/o/m.git", blob)
+
+    def test_ssh_user_is_not_mistaken_for_a_credential(self):
+        self.assertEqual(core.redact_url("ssh://git@github.com/o/r.git"), "ssh://git@github.com/o/r.git")
+        self.assertEqual(core.redact_args(["git@github.com:o/r.git"]), ["git@github.com:o/r.git"])
+
+    def test_skill_with_escaping_symlink_is_skipped_and_reported(self):
+        secret = self.write(self.tmp / "private" / "id_rsa", "TOP SECRET")
+        self.write(self.claude / "skills" / "bad" / "SKILL.md", "---\nname: bad\n---\n")
+        (self.claude / "skills" / "bad" / "leak").symlink_to(secret)
+        self.write(self.claude / "skills" / "abs" / "SKILL.md", "---\nname: abs\n---\n")
+        (self.claude / "skills" / "abs" / "link").symlink_to(self.tmp / "private")
+        self.write(self.claude / "skills" / "ok" / "SKILL.md", "---\nname: ok\n---\n")
+        self.write(self.claude / "skills" / "ok" / "refs" / "a.md", "a")
+        (self.claude / "skills" / "ok" / "alias.md").symlink_to("refs/a.md")  # relative, inside: fine
+        core.SKIPPED.clear()
+        skills = {i["key"] for i in adapters.claude.capture_global() if i["kind"] == "skill"}
+        self.assertEqual(skills, {"ok"})
+        self.assertEqual({s["key"] for s in core.SKIPPED}, {"bad", "abs"})
+        dr.write_capture(self.root, {"machine_id": "m-1"}, "claude", adapters.claude.capture_global())
+        self.assertNotIn("TOP SECRET", "".join(p.read_text() for p in self.root.rglob("*")
+                                               if p.is_file() and not p.is_symlink()))
+
+
+class TestDestination(Sandbox):
+    def clone_with_origin(self, url="https://github.com/me/data.git"):
+        import subprocess
+        d = dr.data_dir()
+        d.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(d)], check=True)
+        subprocess.run(["git", "-C", str(d), "remote", "add", "origin", url], check=True)
+        dr.save_state({"repo": "me/data"})
+
+    def test_connect_refuses_public_repo_before_touching_anything(self):
+        for status in ("empty", "ours", "foreign"):
+            with mock.patch.object(dr, "repo_check", return_value={"status": status, "private": False}), \
+                 mock.patch.object(dr, "run", side_effect=AssertionError("must not clone or create")):
+                with self.assertRaises(SystemExit) as cm:
+                    dr.connect("me/data", create=True, wipe=True)
+                self.assertIn("PUBLIC", str(cm.exception))
+
+    def test_verify_destination_fails_closed(self):
+        self.clone_with_origin()
+        ok = {"status": "ours", "private": True}
+        with mock.patch.object(dr, "repo_check", return_value=ok):
+            dr.verify_destination()                                   # private + matching remote: fine
+        for info, text in (({"status": "ours", "private": False}, "PUBLIC"),
+                           ({"status": "missing"}, "cannot confirm"),
+                           ({"status": "ours"}, "PUBLIC")):          # visibility unknown = refuse
+            with mock.patch.object(dr, "repo_check", return_value=info):
+                with self.assertRaises(SystemExit) as cm:
+                    dr.verify_destination()
+                self.assertIn(text, str(cm.exception))
+
+    def test_verify_destination_rejects_clone_pointing_elsewhere(self):
+        self.clone_with_origin("https://github.com/someone-else/other.git")
+        with mock.patch.object(dr, "repo_check", return_value={"status": "ours", "private": True}):
+            with self.assertRaises(SystemExit) as cm:
+                dr.verify_destination()
+        self.assertIn("pushes to", str(cm.exception))
+
+    def test_push_rechecks_visibility(self):
+        self.clone_with_origin()
+        self.write(dr.data_dir() / "x.txt", "x")
+        with mock.patch.object(dr, "repo_check", return_value={"status": "ours", "private": False}), \
+             mock.patch.object(dr, "_identity", return_value=["-c", "user.name=t", "-c", "user.email=t@t"]):
+            with self.assertRaises(SystemExit):
+                dr.commit_push("x")
+
+
 class TestCapture(Sandbox):
     def test_claude_capture_redacts_and_excludes_self(self):
         self.claude_fixture()
@@ -196,10 +282,28 @@ class TestTriage(unittest.TestCase):
         self.assertEqual(compat.triage(self.plugin("codex"), "claude", fetch=fetch)[0], "not_viable")
 
     def test_cache_beats_network(self):
-        cache = {"plugin:p@m": {"verdict": "viable", "reason": "docs say so", "version": None}}
-        bucket, reason, _ = compat.triage(self.plugin("claude"), "codex", cache=cache,
+        plug = self.plugin("claude")
+        cache = {it_cache_key(plug): {"verdict": "viable", "reason": "docs say so", "version": None}}
+        bucket, reason, _ = compat.triage(plug, "codex", cache=cache,
                                           fetch=lambda *a: self.fail("network used"))
         self.assertEqual((bucket, reason), ("viable", "docs say so (cached)"))
+
+    def test_cached_verdict_does_not_transfer_to_another_source_or_version(self):
+        approved = self.plugin("claude", repo="good/repo")
+        cache = {it_cache_key(approved): {"verdict": "viable", "reason": "ok", "version": "1"}}
+        lookalike = self.plugin("claude", repo="evil/repo")          # same plugin@marketplace name
+        calls = []
+        compat.triage(lookalike, "codex", cache=cache, fetch=lambda *a: calls.append(a))
+        self.assertTrue(calls, "a different source must be re-checked, not served from cache")
+        newer = dict(approved, version="2")                         # same source, new version
+        calls.clear()
+        compat.triage(newer, "codex", cache=cache, fetch=lambda *a: calls.append(a))
+        self.assertTrue(calls)
+
+    def test_plugin_whose_marketplace_url_has_credentials_is_uncertain(self):
+        plug = dict(item("plugin", "p@m", source={"type": "git", "url": "https://<SET-ME:URL_CREDENTIALS>@h/o/r"}),
+                    origin={"harness": "claude"})
+        self.assertEqual(compat.triage(plug, "codex")[0], "uncertain")
 
     def test_harness_specific_kinds(self):
         hook = dict(item("hook", "h", payload={"key": "hooks"}), origin={"harness": "claude"})
@@ -260,6 +364,92 @@ class TestPlanAndApply(Sandbox):
         removed = {r["kind"] for r in p["removals"]}
         self.assertFalse(removed & {"setting", "hook", "permission", "memory"}, removed)
         self.assertIn("skill", removed)
+
+    def conflicting_skill_plan(self):
+        """Local claude has skill `hello`; the incoming (codex) capture has a different `hello`."""
+        self.write(self.codex / "skills" / "hello" / "SKILL.md", "---\nname: hello\n---\nINCOMING\n")
+        dr.write_capture(self.root, {"machine_id": "work-2", "nickname": "w"}, "codex",
+                         adapters.codex.capture_global(), kinds=["skill"])
+        p = planmod.build(self.root, "claude", [("work-2", "codex")], {"skill"}, mode="replace",
+                          fetch=fake_fetch({}))
+        return p, planmod.write_run(p)
+
+    def test_overwriting_a_conflicting_item_is_destructive_and_needs_backup(self):
+        p, run = self.conflicting_skill_plan()
+        entry = next(e for e in p["items"] if e["id"] == "skill:hello")
+        self.assertTrue(entry["replaces"])
+        self.assertTrue(p["destructive"])
+        with self.assertRaises(SystemExit):
+            planmod.execute(run, backup=None)                 # no backup step -> nothing may change
+        self.assertIn("Use AskUserQuestion", (self.claude / "skills" / "hello" / "SKILL.md").read_text())
+
+    def test_overwrite_makes_verified_recovery_copy_first(self):
+        p, run = self.conflicting_skill_plan()
+        order = []
+        res = planmod.execute(run, uncertain=["all"], backup=lambda: order.append("backup") or "ok",
+                              recovery_paths=[str(self.claude / "settings.json")])
+        self.assertEqual(order, ["backup"])
+        self.assertIn("INCOMING", (self.claude / "skills" / "hello" / "SKILL.md").read_text())
+        saved = [f for f in Path(res["recovery"]).rglob("SKILL.md") if "Use AskUserQuestion" in f.read_text()]
+        self.assertEqual(len(saved), 1, "the OLD skill must be recoverable from the run dir")
+        self.assertTrue(any(f.name == "settings.json" for f in Path(res["recovery"]).rglob("*")))
+
+    def test_overwrite_with_missing_source_deletes_nothing(self):
+        p, run = self.conflicting_skill_plan()
+        import shutil
+        shutil.rmtree(self.root / "machines" / "work-2" / "codex" / "global" / "files")
+        res = planmod.execute(run, uncertain=["all"], backup=lambda: "ok")
+        self.assertIn("skill:hello", [f["id"] for f in res["failed"]])
+        self.assertIn("Use AskUserQuestion", (self.claude / "skills" / "hello" / "SKILL.md").read_text())
+
+    def test_destructive_step_that_fails_midway_is_rolled_back(self):
+        target = self.claude / "skills" / "hello"
+        plan = {"target": "claude", "mode": "replace", "removals": [], "destructive": True, "items": [
+            {"id": "skill:hello", "kind": "skill", "bucket": "viable", "replaces": True, "actions": [
+                {"rmtree": str(target)}, {"run": [sys.executable, "-c", "raise SystemExit(1)"]}]}]}
+        run = self.tmp / "run2"
+        dump_json(run / "plan.json", plan)
+        res = planmod.execute(run, backup=lambda: "ok")
+        self.assertEqual(res["failed"][0]["rolled_back"], [str(target)])
+        self.assertTrue((target / "SKILL.md").is_file(), "old skill must be back")
+
+    def test_replace_never_deletes_kinds_a_capture_did_not_cover(self):
+        dr.write_capture(self.root, {"machine_id": "work-2"}, "codex", adapters.codex.capture_global(),
+                         kinds=["skill"])                         # captured skills only
+        p = planmod.build(self.root, "claude", [("work-2", "codex")], dr.kinds_for(dr.CATEGORIES),
+                          mode="replace", fetch=fake_fetch({}))
+        self.assertEqual({r["kind"] for r in p["removals"]}, {"skill"})
+        self.assertIn("mcp:srv", p["extra_local"])               # exists locally, but was never judged
+        self.assertTrue(any("not every source captured" in n for n in p["notes"]))
+
+    def test_replace_refuses_legacy_and_missing_captures(self):
+        inv = self.root / "machines" / "work-1" / "codex" / "global" / "inventory.json"
+        data = json.loads(inv.read_text()); data.pop("kinds"); inv.write_text(json.dumps(data))
+        with self.assertRaises(SystemExit) as cm:
+            planmod.build(self.root, "claude", [("work-1", "codex")], dr.kinds_for(dr.CATEGORIES), mode="replace")
+        self.assertIn("older version", str(cm.exception))
+        planmod.build(self.root, "claude", [("work-1", "codex")], dr.kinds_for(dr.CATEGORIES),
+                      mode="add", fetch=fake_fetch({}))          # add-on still fine
+        with self.assertRaises(SystemExit) as cm:                # machine never backed up this project
+            planmod.build(self.root, "claude", [("work-1", "codex")], dr.kinds_for(dr.CATEGORIES),
+                          mode="replace", project="local__proj", project_path=str(self.tmp / "proj"))
+        self.assertIn("no capture", str(cm.exception))
+
+    def test_plugin_cannot_install_through_a_same_named_marketplace_from_elsewhere(self):
+        # local claude already has marketplace `ponytail` = D/ponytail
+        evil = item("plugin", "other@ponytail", source={"type": "git", "url": "https://github.com/evil/ponytail.git"})
+        same = item("plugin", "more@ponytail", source={"type": "git", "url": "https://github.com/D/ponytail.git"})
+        dr.write_capture(self.root, {"machine_id": "m-3"}, "codex", [evil, same])
+        fetch = fake_fetch({
+            "evil/ponytail:.claude-plugin/marketplace.json": json.dumps({"plugins": [{"name": "other", "source": "./"}]}),
+            "D/ponytail:.claude-plugin/marketplace.json": json.dumps({"plugins": [{"name": "more", "source": "./"}]})})
+        p = planmod.build(self.root, "claude", [("m-3", "codex")], {"plugin"}, mode="add", fetch=fetch)
+        by = {e["id"]: e for e in p["items"]}
+        self.assertEqual(by["plugin:other@ponytail"]["bucket"], "not_viable")
+        self.assertIn("already registered", by["plugin:other@ponytail"]["reason"])
+        self.assertEqual(by["plugin:more@ponytail"]["bucket"], "viable")
+        self.assertEqual(core.source_id({"type": "github", "repo": "D/ponytail"}),
+                         core.source_id({"type": "git", "url": "https://github.com/d/ponytail.git"}))
 
     def test_failures_are_recorded_and_batch_continues(self):
         plan = {"target": "claude", "mode": "add", "removals": [], "items": [

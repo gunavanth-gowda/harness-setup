@@ -33,7 +33,10 @@ and the plan lists what was overridden.
 - Mode:
   - **Add-on (recommended)**: install only what's missing; never removes anything.
   - **Replace**: also removes local items, within the chosen scope only, that aren't in the
-    incoming setup. The current setup is backed up to the repo before anything is removed.
+    incoming setup, and overwrites items whose config differs. It only deletes what every
+    selected source explicitly captured, and refuses sources with no capture or an old capture
+    format. Before anything is deleted or overwritten it makes a verified local recovery copy
+    (printed as `recovery` in the result) and rolls back a step that fails part-way.
 
 ## 3. Build the plan
 
@@ -50,8 +53,10 @@ It prints `run_dir`, counts per bucket, and the uncertain items. Buckets:
 For each uncertain **plugin** (skip if there are none): find its repository from the plan's
 evidence or the marketplace, read its README/docs (`gh api repos/<o>/<r>/readme -H "Accept: application/vnd.github.raw"`
 or a web fetch), and look for an explicit statement about this harness.
-- Explicitly supported -> `hsetup verdict --harness <h> --item <id> --verdict viable --reason "README says it supports <harness>" --url <url> --quote "<exact sentence>"`
+- Explicitly supported -> `hsetup verdict --harness <h> --item <id> --source-id <source_id> [--ref <ref>] --verdict viable --reason "README says it supports <harness>" --url <url> --quote "<exact sentence>"`
 - Explicitly not supported -> same with `--verdict not_viable`
+- `source_id` / `ref` come from the plan's uncertain list. A verdict is bound to that exact
+  marketplace source, so it never carries over to a same-named plugin from somewhere else.
 - Nothing explicit -> leave it uncertain. **Never invent or paraphrase a quote**; it must be verbatim.
 
 If you recorded any verdicts, re-run the same `hsetup plan` command (verdicts are cached and shared

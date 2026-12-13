@@ -7,7 +7,8 @@ from pathlib import Path
 
 from . import adapters, plan as planmod
 from . import datarepo as dr
-from .core import fingerprint, git_remote, item_id, load_json, now, project_key
+from . import core
+from .core import cache_key, fingerprint, git_remote, item_id, load_json, now, project_key
 
 
 def emit(obj):
@@ -67,6 +68,7 @@ def drift_hash(items):
 
 def do_backup(harness, scope_override=None, projects=None, message=None):
     state = require_repo()
+    dr.verify_destination()  # private + really the push target, before anything is written
     adapter = adapters.get(harness)
     scope, kinds = scoped_kinds(state, harness, scope_override)
     if scope_override:
@@ -76,13 +78,15 @@ def do_backup(harness, scope_override=None, projects=None, message=None):
     chosen = state.get("projects", {}).get(harness, [])
     project_paths = "all" if chosen == "all" else set(chosen)
     dr.pull()
+    core.SKIPPED.clear()
     global_items, proj = _capture(adapter, kinds, project_paths)
-    dr.write_capture(dr.data_dir(), state, harness, global_items, proj)
+    dr.write_capture(dr.data_dir(), state, harness, global_items, proj, kinds=kinds)
     pushed = dr.commit_push(message or "backup: %s/%s" % (state["machine_id"], harness))
     state.setdefault("harnesses", {})[harness] = {"last_backup": now(), "hash": drift_hash(global_items)}
     dr.save_state(state)
     return {"machine": state["machine_id"], "harness": harness, "scope": scope,
-            "items": len(global_items), "projects": sorted(proj), "pushed": pushed}
+            "items": len(global_items), "projects": sorted(proj), "pushed": pushed,
+            "skipped": list(core.SKIPPED)}
 
 
 def cmd_backup(a):
@@ -119,7 +123,8 @@ def cmd_plan(a):
     by = planmod.summary(plan)
     emit({"run_dir": str(run_dir), "counts": {k: len(v) for k, v in by.items()},
           "removals": len(plan["removals"]),
-          "uncertain": [{"id": e["id"], "reason": e["reason"], "origin": e["origin"]}
+          "uncertain": [{"id": e["id"], "reason": e["reason"], "origin": e["origin"],
+                         "source_id": e["source_id"], "ref": e["ref"]}
                         for e in by.get("uncertain", [])]})
     print(planmod.render(plan), file=sys.stderr)
 
@@ -146,7 +151,11 @@ def cmd_status(a):
 
 def cmd_verdict(a):
     require_repo()
-    dr.compat_record(dr.data_dir(), a.harness, a.item, a.verdict, a.reason,
+    if a.item.startswith("plugin:") and not a.source_id:
+        raise SystemExit("plugin verdicts must name the marketplace source: pass --source-id "
+                         "(and --ref) exactly as printed by `hsetup plan`")
+    key = cache_key(a.item, a.source_id, a.ref) if a.source_id else a.item
+    dr.compat_record(dr.data_dir(), a.harness, key, a.verdict, a.reason,
                      {"url": a.url, "quote": a.quote}, a.version)
     dr.commit_push("compat: %s on %s" % (a.item, a.harness), push=False)
     emit({"recorded": a.item, "verdict": a.verdict})
@@ -156,7 +165,9 @@ def cmd_apply(a):
     plan = load_json(Path(a.run_dir) / "plan.json")
     uncertain = [] if a.uncertain in (None, "none") else a.uncertain.split(",")
     backup = lambda: do_backup(plan["target"], message="backup before replace on %s" % now())
-    results = planmod.execute(a.run_dir, uncertain, backup=backup, root=dr.data_dir())
+    recovery = adapters.get(plan["target"]).recovery_paths(plan.get("project_path"))
+    results = planmod.execute(a.run_dir, uncertain, backup=backup, root=dr.data_dir(),
+                              recovery_paths=recovery)
     after = do_backup(plan["target"], message="backup after restore") if not a.no_backup else None
     emit(dict(results, backup_after=after))
 
@@ -210,7 +221,10 @@ def main(argv=None):
     s.add_argument("--harness", **H); s.add_argument("--item", required=True)
     s.add_argument("--verdict", required=True, choices=("viable", "uncertain", "not_viable"))
     s.add_argument("--reason", required=True); s.add_argument("--url"); s.add_argument("--quote")
-    s.add_argument("--version"); s.set_defaults(fn=cmd_verdict)
+    s.add_argument("--version")
+    s.add_argument("--source-id", help="the plan's source_id for this plugin's marketplace")
+    s.add_argument("--ref", help="the plan's ref for this plugin's marketplace, if any")
+    s.set_defaults(fn=cmd_verdict)
     s = sub.add_parser("apply", help="run a plan in one batch (the single approval)")
     s.add_argument("run_dir"); s.add_argument("--uncertain", help="all | none | comma list of item ids")
     s.add_argument("--no-backup", action="store_true", help="skip the backup after restoring")

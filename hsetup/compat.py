@@ -11,7 +11,7 @@ import subprocess
 from pathlib import Path
 
 from . import adapters
-from .core import item_id, needs_secrets
+from .core import it_cache_key, needs_secrets
 
 VIABLE, UNCERTAIN, NOT_VIABLE = "viable", "uncertain", "not_viable"
 MANIFEST = {"claude": ".claude-plugin/plugin.json", "codex": ".codex-plugin/plugin.json"}
@@ -135,10 +135,14 @@ def triage(it, target, project=False, cache=None, fetch=gh_fetch):
             return NOT_VIABLE, "comes from a local/bundled %s marketplace" % origin, None
         if source.get("type") == "local" and it["key"].split("@", 1)[1] not in adapter.known_marketplaces():
             return UNCERTAIN, "local marketplace folder from another machine; may not exist here", None
+        missing = needs_secrets(it)
+        if missing:
+            return UNCERTAIN, "marketplace URL carries credentials (%s); add it here by hand" % ", ".join(missing), None
         if same:
             return VIABLE, "same harness", None
-        cached = (cache or {}).get(item_id(it))
-        if cached and cached.get("version") in (None, it.get("version")):
+        # A cached verdict only counts for this plugin from this exact source, ref and version.
+        cached = (cache or {}).get(it_cache_key(it))
+        if cached and cached.get("version") == it.get("version"):
             return cached["verdict"], cached["reason"] + " (cached)", cached.get("evidence")
         return check_plugin(it, target, fetch)
     return UNCERTAIN, "no rule for %s" % kind, None

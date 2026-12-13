@@ -6,17 +6,15 @@
 #                     never by pushing to main directly. So the owner merges their own PRs freely,
 #                     and every other PR needs the owner's approval.
 # GitHub can't condition on who authored the PR; "admin merges via PR" is the closest it gets.
+#
+# Safe to re-run: rulesets are updated IN PLACE (never deleted first), protection is verified
+# before the old classic rule is removed, and any unexpected error stops the script.
 # Usage: scripts/protect-main.sh <owner/repo>      (needs repo admin rights via `gh auth login`)
 set -euo pipefail
 repo="${1:?usage: $0 <owner/repo>}"
+branch="${2:-main}"
 
-# idempotent: replace our rulesets, and drop the older classic protection if present
-for name in main-integrity main-pr-review; do
-  id=$(gh api "repos/$repo/rulesets" --jq ".[] | select(.name==\"$name\") | .id" || true)
-  [ -n "$id" ] && gh api -X DELETE "repos/$repo/rulesets/$id" >/dev/null
-done
-
-gh api -X POST "repos/$repo/rulesets" --input - >/dev/null <<JSON
+INTEGRITY=$(cat <<'JSON'
 {
   "name": "main-integrity", "target": "branch", "enforcement": "active",
   "conditions": { "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] } },
@@ -34,8 +32,9 @@ gh api -X POST "repos/$repo/rulesets" --input - >/dev/null <<JSON
   ]
 }
 JSON
+)
 
-gh api -X POST "repos/$repo/rulesets" --input - >/dev/null <<JSON
+PR_REVIEW=$(cat <<'JSON'
 {
   "name": "main-pr-review", "target": "branch", "enforcement": "active",
   "conditions": { "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] } },
@@ -50,7 +49,43 @@ gh api -X POST "repos/$repo/rulesets" --input - >/dev/null <<JSON
   ]
 }
 JSON
+)
 
-# the rulesets replace the old classic rule (if both exist, the stricter one wins and blocks the owner)
-gh api -X DELETE "repos/$repo/branches/main/protection" >/dev/null 2>&1 || true
-echo "main is protected on $repo: PRs only (no direct pushes for anyone), owner approval needed for others' PRs, owner merges own PRs, CI required for all."
+upsert() {  # <name> <json>  -> create, or update the existing ruleset in place
+  local name="$1" body="$2" id
+  id=$(gh api "repos/$repo/rulesets" --jq "[.[] | select(.name==\"$name\") | .id][0] // empty")
+  if [ -n "$id" ]; then
+    gh api -X PUT "repos/$repo/rulesets/$id" --input - <<<"$body" >/dev/null
+  else
+    gh api -X POST "repos/$repo/rulesets" --input - <<<"$body" >/dev/null
+  fi
+}
+
+verify_rules() {  # every rule must be in force on the branch, or fail loudly
+  local have r
+  have=" $(gh api "repos/$repo/rules/branches/$branch" --jq '.[].type' | sort -u | tr '\n' ' ')"
+  for r in deletion non_fast_forward pull_request required_status_checks; do
+    case "$have" in *" $r "*) ;; *) echo "NOT PROTECTED: rule '$r' is not in force on $branch" >&2; exit 1 ;; esac
+  done
+}
+
+upsert main-integrity "$INTEGRITY"
+upsert main-pr-review "$PR_REVIEW"
+verify_rules
+
+# The rulesets replace the old classic rule. Layering would make the stricter one block the owner.
+# Only "there was none" is an acceptable failure here.
+if out=$(gh api -X DELETE "repos/$repo/branches/$branch/protection" 2>&1); then
+  echo "removed the old classic branch protection"
+else
+  case "$out" in
+    *"Branch not protected"*) ;;
+    *) echo "could not remove classic branch protection: $out" >&2; exit 1 ;;
+  esac
+fi
+if gh api "repos/$repo/branches/$branch/protection" >/dev/null 2>&1; then
+  echo "classic branch protection is still active and may block the owner" >&2; exit 1
+fi
+
+verify_rules
+echo "$branch is protected on $repo: PRs only (no direct pushes for anyone), owner approval needed for others' PRs, owner merges own PRs, CI required for all."

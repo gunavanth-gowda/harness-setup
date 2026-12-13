@@ -15,6 +15,8 @@ approval so it is one approval, not a sandbox failure.
 1. Run `hsetup backup --harness <h>`. It uses the scope and projects chosen during setup.
    - If the user wants to change what's included, ask (same choices as setup step 5) and pass
      `--scope a,b,c` and/or `--projects none|all|path1,path2`. Those choices are remembered.
-2. Report: item count, projects, whether anything changed (`pushed: false` = nothing new), and
+2. Report anything in `skipped` (for example a skill that contains a symlink pointing outside its
+   folder is never copied) so the user knows what was left out.
+3. Report: item count, projects, whether anything changed (`pushed: false` = nothing new), and
    the repo link. Secrets are stored only as `<SET-ME:NAME>` placeholders.
-3. If the push fails with an auth error, tell the user to run `gh auth setup-git` and retry.
+4. If the push fails with an auth error, tell the user to run `gh auth setup-git` and retry.

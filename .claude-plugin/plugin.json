@@ -1,10 +1,20 @@
 {
   "name": "harness-setup",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Back up and restore your AI-harness setup (plugins, skills, MCP, instructions) across machines, harnesses and projects via your own private GitHub repo",
-  "author": { "name": "gunavanth-gowda", "url": "https://github.com/gunavanth-gowda" },
+  "author": {
+    "name": "gunavanth-gowda",
+    "url": "https://github.com/gunavanth-gowda"
+  },
   "homepage": "https://github.com/gunavanth-gowda/harness-setup",
   "repository": "https://github.com/gunavanth-gowda/harness-setup",
   "license": "MIT",
-  "keywords": ["sync", "backup", "dotfiles", "codex", "claude-code", "setup"]
+  "keywords": [
+    "sync",
+    "backup",
+    "dotfiles",
+    "codex",
+    "claude-code",
+    "setup"
+  ]
 }

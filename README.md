@@ -52,7 +52,11 @@ Compatibility verdicts are cached in your private repo, so your second laptop do
 | Auto-memory (opt-in) | ✅ | ✅ | ❌ stays within one harness |
 | Per-project personal files | `.claude/settings.local.json`, `CLAUDE.local.md`, per-project MCP | — | matched across machines by **git remote** |
 
-**Never stored:** API keys, tokens, env values and headers. They are saved as `<SET-ME:NAME>` placeholders and you fill them in on the target. OAuth sessions, caches and history are never stored either. Account-level connectors (e.g. claude.ai Gmail/Drive) can't be synced, so restore lists them as manual steps.
+**Private by construction:** the tool refuses a data repo that isn't private, re-checks before every backup, and confirms the local clone pushes to that exact repo. Skills containing symlinks that point outside their folder are skipped and reported, never copied.
+
+**Replace is guarded:** it deletes only what every selected source explicitly captured (a missing, partial or old capture never counts as "you removed it"), makes a verified local recovery copy of everything it will delete or overwrite, and rolls a failed step back. Compatibility verdicts are bound to the exact marketplace source, ref and version, and a plugin never installs through a same-named marketplace registered from somewhere else.
+
+**Never stored:** API keys, tokens, env values, headers, URL credentials and secret-looking arguments. They are saved as `<SET-ME:NAME>` placeholders and you fill them in on the target. OAuth sessions, caches and history are never stored either. Account-level connectors (e.g. claude.ai Gmail/Drive) can't be synced, so restore lists them as manual steps.
 
 ## Install
 
