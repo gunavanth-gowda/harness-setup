@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Protect `main` on the PUBLIC tool repo with two rulesets:
 #   main-integrity  : no deletion, no force-push, all CI jobs must pass. Nobody bypasses.
-#   main-pr-review  : changes only via PR, 1 approval, threads resolved.
-#                     Repo admins (the owner) may bypass the approval, and ONLY when merging a PR,
-#                     never by pushing to main directly. Everyone else needs 1 approval.
+#   main-pr-review  : changes only via PR, and the code owner (.github/CODEOWNERS: the owner) must approve.
+#                     Repo admins (the owner) may bypass that, and ONLY when merging a PR,
+#                     never by pushing to main directly. So the owner merges their own PRs freely,
+#                     and every other PR needs the owner's approval.
 # GitHub can't condition on who authored the PR; "admin merges via PR" is the closest it gets.
 # Usage: scripts/protect-main.sh <owner/repo>      (needs repo admin rights via `gh auth login`)
 set -euo pipefail
@@ -43,7 +44,7 @@ gh api -X POST "repos/$repo/rulesets" --input - >/dev/null <<JSON
     { "type": "pull_request", "parameters": {
         "required_approving_review_count": 1,
         "dismiss_stale_reviews_on_push": true,
-        "require_code_owner_review": false,
+        "require_code_owner_review": true,
         "require_last_push_approval": false,
         "required_review_thread_resolution": true } }
   ]
@@ -52,4 +53,4 @@ JSON
 
 # the rulesets replace the old classic rule (if both exist, the stricter one wins and blocks the owner)
 gh api -X DELETE "repos/$repo/branches/main/protection" >/dev/null 2>&1 || true
-echo "main is protected on $repo: PRs only (no direct pushes for anyone), 1 approval for others, owner merges own PRs, CI required for all."
+echo "main is protected on $repo: PRs only (no direct pushes for anyone), owner approval needed for others' PRs, owner merges own PRs, CI required for all."
