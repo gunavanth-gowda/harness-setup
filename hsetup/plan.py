@@ -2,11 +2,12 @@
 import json
 import os
 import shutil
+import stat
 import subprocess
 import time
 from pathlib import Path
 
-from . import adapters, compat
+from . import adapters, compat, core
 from .core import (fingerprint, hsetup_home, item_id, it_cache_key, load_json, dump_json, now, source_id,
                    unsafe_links)
 from .datarepo import compat_load, compat_record, load_capture, load_meta
@@ -72,7 +73,14 @@ def build(root, target, sources, kinds, mode="add", project=None, project_path=N
     left_out = set().union(*[load_meta(root, m, h, project)["skipped"] for m, h in sources]) if sources else set()
     merged, overridden = merge([load_capture(root, m, h, project) for m, h in sources])
     merged = {k: v for k, v in merged.items() if v["kind"] in kinds}
+    core.SKIPPED.clear()
+    core.UNREADABLE.clear()
     local_items = adapter.capture_project(project_path) if project else adapter.capture_global()
+    if core.UNREADABLE:
+        raise SystemExit("can't read local config (%s); fix or restore it first. Nothing was changed."
+                         % ", ".join(sorted(set(core.UNREADABLE))))
+    # local items that exist but were skipped as unsafe still occupy their name: never copy over them
+    local_skipped = {"%s:%s" % (s["kind"], s["key"]) for s in core.SKIPPED if s["kind"] != "project"}
     local = {item_id(it): it for it in local_items if it["kind"] in kinds}
     known = adapter.known_marketplaces()
     cache = compat_load(root, target)
@@ -80,6 +88,10 @@ def build(root, target, sources, kinds, mode="add", project=None, project_path=N
     entries, present = [], []
     for key, it in sorted(merged.items()):
         it = translate(it, target)
+        if key in local_skipped:
+            entries.append(_entry(it, "kept_local", "a local item with this name exists but couldn't be "
+                                                    "read safely; leaving it alone"))
+            continue
         have = local.get(key)
         if have and fingerprint(have) == fingerprint(it):
             present.append(key)
@@ -135,11 +147,18 @@ def _marketplace_identity(it, known, bucket, reason):
     """Never let a verdict for one marketplace install from another that shares its name."""
     src = it.get("source") or {}
     mkt = it["key"].split("@", 1)[1]
-    if mkt not in known or src.get("type") == "local":
+    if mkt not in known:
         return bucket, reason
     incoming, local_id = source_id(src), known[mkt]
-    if local_id and local_id.startswith("bundled:") and not incoming:
+    if local_id and local_id.startswith("bundled:") and (not incoming or incoming.startswith("local:")):
         return bucket, reason  # the harness's own built-in marketplace; it is always registered here
+    if src.get("type") == "local":
+        # one marketplace legitimately lives in different folders on different machines, so a different
+        # folder is never blocked, but it is only trusted when it is the same place
+        if incoming != local_id and bucket == compat.VIABLE:
+            return compat.UNCERTAIN, ("marketplace %r is registered here from a different place than the "
+                                      "one this plugin came from" % mkt)
+        return bucket, reason
     if incoming and local_id and incoming != local_id:
         return compat.NOT_VIABLE, ("marketplace %r is already registered here from %s, not %s; "
                                    "remove or rename it first" % (mkt, local_id, incoming))
@@ -275,7 +294,13 @@ def _write_json_atomic(path, data):
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(p.name + ".hsetup-tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    if tmp.exists() or tmp.is_symlink():
+        tmp.unlink()
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)  # private until proven otherwise
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(data, indent=2) + "\n")
+    if p.exists():
+        os.chmod(tmp, stat.S_IMODE(p.stat().st_mode))  # keep the file's own permissions
     os.replace(tmp, p)
 
 
@@ -356,6 +381,16 @@ def execute(run_dir, uncertain=(), backup=None, root=None, recovery_paths=()):
     if destructive:
         if backup is None:
             raise SystemExit("this plan deletes or overwrites local setup; a backup step is required first")
+        staged = run_dir / "staged"  # the backup below rewrites the very capture folders the sources live in
+        try:
+            for n, (_, acts, _, _) in enumerate(steps):
+                for j, act in enumerate(acts):
+                    if "copy_dir" in act and Path(act["copy_dir"]).is_dir():
+                        dst = staged / ("%d-%d" % (n, j))
+                        shutil.copytree(act["copy_dir"], dst, symlinks=True)
+                        act["copy_dir"] = str(dst)
+        except OSError as exc:
+            raise SystemExit("could not stage the files to restore (%s); nothing was changed" % exc)
         results["backup"] = backup()
         paths = [p for _, acts, _, _ in destructive for a in acts for p in action_paths(a)]
         try:  # the user's safety net: the state before this run touched anything

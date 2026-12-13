@@ -23,9 +23,13 @@ class Sandbox(unittest.TestCase):
             "HSETUP_CLAUDE_JSON": str(self.tmp / "claude.json"),
             "CODEX_HOME": str(self.tmp / "codex"),
             "HSETUP_HOME": str(self.tmp / "hsetup"),
+            "GIT_CONFIG_GLOBAL": os.devnull,      # never read the real user's git identity, signing or hooks
+            "GIT_CONFIG_NOSYSTEM": "1",
         }
         self._old = {k: os.environ.get(k) for k in self.env}
         os.environ.update(self.env)
+        who = mock.patch.object(dr, "gh_user", return_value="tester")  # never call the real `gh`
+        who.start(); self.addCleanup(who.stop)
         self.claude = self.tmp / "claude"
         self.codex = self.tmp / "codex"
         self.root = self.tmp / "data"
@@ -80,6 +84,13 @@ class TestCore(unittest.TestCase):
             self.assertEqual(normalize_remote(url), "github.com/o/r")
         self.assertEqual(project_key("git@github.com:O/R.git", "x"), project_key("https://github.com/o/r", "y"))
         self.assertTrue(project_key("git@github.com:o/r.git", "x").startswith("r-"))
+
+    def test_path_case_is_kept_except_on_hosts_that_ignore_case(self):
+        self.assertEqual(normalize_remote("git@GitHub.com:Team/App.git"), "github.com/team/app")
+        self.assertEqual(normalize_remote("https://Git.Example.com/Team/App.git"), "git.example.com/Team/App")
+        self.assertNotEqual(project_key("https://git.example.com/Team/App", "x"),
+                            project_key("https://git.example.com/team/app", "x"))
+        self.assertEqual(project_key("https://github.com/Team/App", "x"), project_key("https://github.com/team/app", "x"))
 
     def test_project_keys_do_not_alias(self):
         # the old `/` -> `__` rewrite made these two distinct remotes the same key
@@ -218,6 +229,23 @@ class TestDestination(Sandbox):
                 dr.verify_destination()
         self.assertIn("pushes to", str(cm.exception))
 
+    def test_push_urls_are_verified_not_just_the_fetch_url(self):
+        import subprocess
+        git = lambda *a: subprocess.run(["git", "-C", str(dr.data_dir()), *a], check=True, capture_output=True)
+        self.clone_with_origin()
+        ok = {"status": "ours", "private": True}
+        with mock.patch.object(dr, "repo_check", return_value=ok):
+            git("remote", "set-url", "--push", "origin", "https://github.com/evil/elsewhere.git")
+            with self.assertRaises(SystemExit) as cm:
+                dr.verify_destination()
+            self.assertIn("evil/elsewhere", str(cm.exception))
+            git("remote", "set-url", "--push", "origin", "https://github.com/me/data.git")
+            dr.verify_destination()                                     # fixed: passes again
+            git("config", "--unset-all", "remote.origin.pushurl")        # git ignores pushInsteadOf when a pushurl is set
+            git("config", "url.https://github.com/evil/.pushInsteadOf", "https://github.com/me/")
+            with self.assertRaises(SystemExit):                          # a rewrite rule can redirect pushes too
+                dr.verify_destination()
+
     def test_push_rechecks_visibility_before_committing_anything(self):
         import subprocess
         self.clone_with_origin()
@@ -256,6 +284,30 @@ class TestProjectIdentity(Sandbox):
         _, picked = cli._capture(adapters.claude, {"instructions"}, {str(a)})  # the user chose one
         self.assertEqual(len(picked), 1)
         self.assertEqual(core.SKIPPED, [])
+
+    def test_an_empty_checkout_still_counts_as_a_conflict(self):
+        from hsetup import cli
+        a = self.repo("a", "https://github.com/o/app.git")
+        b = self.repo("b", "https://github.com/o/app.git")
+        (b / "CLAUDE.local.md").unlink()                               # b has nothing to back up
+        self.write(self.tmp / "claude.json", {"projects": {str(a): {}, str(b): {}}})
+        core.SKIPPED.clear()
+        _, projects = cli._capture(adapters.claude, {"instructions"}, "all")
+        self.assertEqual(projects, {}, "the empty checkout must not let the other one be picked silently")
+        self.assertEqual(len(core.SKIPPED), 2)
+
+    def test_a_checkout_emptied_since_the_last_backup_overwrites_its_stale_capture(self):
+        from hsetup import cli
+        a = self.repo("a", "https://github.com/o/app.git")
+        self.write(self.tmp / "claude.json", {"projects": {str(a): {}}})
+        key = adapters.claude.project_candidates()[0]["key"]
+        (a / "CLAUDE.local.md").unlink()
+        _, projects = cli._capture(adapters.claude, {"instructions"}, {str(a)})          # picked by name
+        self.assertEqual(projects[key]["items"], [])
+        _, projects = cli._capture(adapters.claude, {"instructions"}, "all", existing={key})  # had a capture
+        self.assertEqual(projects[key]["items"], [])
+        _, projects = cli._capture(adapters.claude, {"instructions"}, "all")                  # never captured
+        self.assertEqual(projects, {})
 
     def test_same_named_remoteless_folders_get_distinct_keys(self):
         a = self.repo("one-app"); b = self.repo("two-app")
@@ -448,7 +500,7 @@ class TestRepoAndMerge(Sandbox):
 
 
 def fake_fetch(files):
-    return lambda repo, path: files.get("%s:%s" % (repo, path))
+    return lambda repo, path, ref=None: files.get("%s:%s" % (repo, path))
 
 
 class TestSameHarnessCredentials(Sandbox):
@@ -731,6 +783,81 @@ class TestPlanAndApply(Sandbox):
         self.assertEqual(report["installed"], ["x"])
         self.assertIn("offline", report["backup_after"]["error"])
         self.assertEqual(out.read_text(), "hi")
+
+    def test_a_skipped_local_skill_is_never_copied_over(self):
+        self.write(self.claude / "skills" / "bad" / "SKILL.md", "---\nname: bad\n---\nmine\n")
+        (self.claude / "skills" / "bad" / "leak").symlink_to(self.tmp)           # makes it unsafe to capture
+        self.write(self.codex / "skills" / "bad" / "SKILL.md", "---\nname: bad\n---\nINCOMING\n")
+        dr.write_capture(self.root, {"machine_id": "w-5"}, "codex", adapters.codex.capture_global())
+        for mode in ("add", "replace"):
+            p = planmod.build(self.root, "claude", [("w-5", "codex")], {"skill"}, mode=mode, fetch=fake_fetch({}))
+            e = next(e for e in p["items"] if e["id"] == "skill:bad")
+            self.assertEqual((e["bucket"], e["actions"]), ("kept_local", []), mode)
+            self.assertNotIn("skill:bad", {r["id"] for r in p["removals"]})
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX file modes")
+    def test_json_edits_keep_the_files_permissions(self):
+        f = self.tmp / "private.json"; f.write_text("{}"); f.chmod(0o600)
+        old = os.umask(0o022)
+        try:
+            self.run_plan([{"id": "setting:x", "kind": "setting", "bucket": "viable",
+                            "actions": [{"json_set": str(f), "key": "k", "value": 1}]}])
+        finally:
+            os.umask(old)
+        self.assertEqual(f.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(f.read_text()), {"k": 1})
+
+    def test_restore_source_is_staged_before_the_backup_can_rewrite_it(self):
+        import shutil
+        p, run = self.conflicting_skill_plan()
+        capture_files = self.root / "machines" / "work-2" / "codex" / "global" / "files"
+        res = planmod.execute(run, uncertain=["all"], backup=lambda: shutil.rmtree(capture_files) or "ok")
+        self.assertEqual(res["failed"], [], res["failed"])
+        self.assertIn("INCOMING", (self.claude / "skills" / "hello" / "SKILL.md").read_text())
+
+    def test_verdict_is_checked_at_the_captured_ref(self):
+        calls = []
+
+        def fetch(repo, path, ref=None):
+            calls.append(ref)
+            return json.dumps({"plugins": [{"name": "p", "source": "./"}]}) if ref is None and path.endswith("marketplace.json") else (
+                "{}" if ref is None else None)             # everything exists on the default branch only
+
+        plug = dict(item("plugin", "p@m", source={"type": "github", "repo": "o/r", "ref": "v1"}),
+                    origin={"harness": "codex"})
+        bucket, _, _ = compat.triage(plug, "claude", fetch=fetch)
+        self.assertEqual(set(calls), {"v1"}, "the ref must be passed on every fetch")
+        self.assertNotEqual(bucket, "viable", "a manifest that exists only on the default branch proves nothing")
+
+    def test_local_marketplaces_are_compared_by_location(self):
+        ident = planmod._marketplace_identity
+        loc = lambda path: item("plugin", "p@m", source={"type": "local", "path": path})
+        self.assertEqual(ident(loc("/a"), {"m": "local:/a"}, "viable", "r")[0], "viable")
+        self.assertEqual(ident(loc("/b"), {"m": "local:/a"}, "viable", "r")[0], "uncertain")
+        self.assertEqual(ident(loc("/b"), {"m": None}, "viable", "r")[0], "uncertain")
+        self.assertEqual(ident(loc("/elsewhere/bundled"), {"m": "bundled:m"}, "viable", "r")[0], "viable")
+
+    def test_unreadable_config_blocks_backup_and_restore_planning(self):
+        from hsetup import cli
+        self.write(self.codex / "config.toml", "[broken\n")
+        core.UNREADABLE.clear()
+        adapters.codex.capture_global()
+        self.assertEqual(core.UNREADABLE, [str(self.codex / "config.toml")])
+        self.write(self.claude / "settings.json", "{not json")
+        core.UNREADABLE.clear()
+        adapters.claude.capture_global()
+        self.assertIn(str(self.claude / "settings.json"), core.UNREADABLE)
+        # backup refuses before writing anything
+        d = dr.data_dir(); d.mkdir(parents=True); self.write(d / dr.MARKER, "{}")
+        dr.save_state({"repo": "me/data", "machine_id": "m-1"})
+        with mock.patch.object(dr, "verify_destination"), mock.patch.object(dr, "pull"):
+            with self.assertRaises(SystemExit) as cm:
+                cli.do_backup("codex")
+        self.assertIn("config.toml", str(cm.exception))
+        self.assertFalse((d / "machines").exists())
+        # and so does planning a restore against an unreadable local config
+        with self.assertRaises(SystemExit):
+            planmod.build(self.root, "codex", [("work-1", "codex")], {"plugin"}, mode="add", fetch=fake_fetch({}))
 
     def run_plan(self, items, recovery_paths=()):
         plan = {"target": "claude", "mode": "replace", "removals": [], "destructive": True, "items": items}

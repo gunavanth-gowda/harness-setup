@@ -4,7 +4,7 @@ import shutil
 import tomllib
 from pathlib import Path
 
-from ..core import (SELF_MARKETPLACE, item, redact_args, redact_url, redact_values, skip, source_id,
+from ..core import (SELF_MARKETPLACE, UNREADABLE, item, redact_args, redact_url, redact_values, skip, source_id,
                     tree_digest, unsafe_links)
 
 NAME = "codex"
@@ -23,9 +23,13 @@ def detect():
 
 
 def config():
+    path = home() / "config.toml"
+    if not path.exists():
+        return {}
     try:
-        return tomllib.loads((home() / "config.toml").read_text(encoding="utf-8"))
+        return tomllib.loads(path.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError):
+        UNREADABLE.append(str(path))  # present but unparsable: callers must not treat it as empty
         return {}
 
 
@@ -185,7 +189,7 @@ def known_marketplaces():
     """name -> where it really comes from (None if it can't be told)."""
     known = {name: source_id(neutral_source(m)) for name, m in (config().get("marketplaces") or {}).items()}
     for bundled in ("openai-bundled", "openai-curated", "openai-primary-runtime"):
-        known.setdefault(bundled, "bundled:" + bundled)
+        known[bundled] = "bundled:" + bundled  # always the harness's own, wherever this machine keeps it
     return known
 
 

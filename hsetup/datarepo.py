@@ -118,10 +118,16 @@ def verify_destination(repo=None, clone=None):
                          "(gh repo edit %s --visibility private) or pick another repo." % (repo, repo))
     d = Path(clone) if clone else data_dir()
     if (d / ".git").is_dir():
-        remote = normalize_remote(_out(["git", "remote", "get-url", "origin"], cwd=d))
-        if remote != "github.com/%s" % repo.lower():
-            raise SystemExit("the local data clone pushes to %r, not %s; run the setup skill again"
-                             % (remote, repo))
+        # `git push` uses the PUSH urls (pushurl / pushInsteadOf), which can differ from the fetch url
+        urls = []
+        for extra in ([], ["--push"]):
+            out = _out(["git", "remote", "get-url", *extra, "--all", "origin"], cwd=d)
+            urls += [u.strip() for u in out.splitlines() if u.strip()]
+        want = "github.com/%s" % repo.lower()
+        bad = sorted({normalize_remote(u) or u for u in urls if normalize_remote(u) != want})
+        if not urls or bad:
+            raise SystemExit("the local data clone pushes to %s, not %s; run the setup skill again"
+                             % (", ".join(bad) or "nowhere (no origin)", repo))
 
 
 def connect(repo, create=False, wipe=False):
@@ -290,6 +296,11 @@ def load_capture(root, machine, harness, project=None):
             it["_files"] = str(f)
         items.append(it)
     return items
+
+
+def captured_project_keys(root, machine, harness):
+    """Project keys this machine/harness has already captured."""
+    return {p.name for p in Path(root).glob("machines/%s/%s/projects/*" % (machine, harness)) if p.is_dir()}
 
 
 def load_meta(root, machine, harness, project=None):

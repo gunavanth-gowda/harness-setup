@@ -16,6 +16,22 @@ def hsetup_home():
     return Path(os.environ.get("HSETUP_HOME") or Path.home() / ".harness-setup")
 
 
+UNREADABLE = []  # config files that exist but couldn't be parsed; a capture must not trust them
+
+
+def load_json_checked(path):
+    """Like load_json, but remembers a file that exists and fails to parse, so callers can refuse
+    to treat 'unreadable' as 'empty'."""
+    p = Path(path)
+    if not p.exists():
+        return {}
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        UNREADABLE.append(str(p))
+        return {}
+
+
 def load_json(path, default=None):
     try:
         return json.loads(Path(path).read_text(encoding="utf-8"))
@@ -129,8 +145,13 @@ def now():
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
+CASE_INSENSITIVE_HOSTS = ("github.com", "gitlab.com", "bitbucket.org")
+
+
 def normalize_remote(url):
-    """git@github.com:o/r.git, https://github.com/o/r -> github.com/o/r"""
+    """git@github.com:o/r.git, https://github.com/o/r -> github.com/o/r.
+    The host is always lower-cased; the path only on hosts known to ignore case (a self-hosted
+    server may treat Team/App and team/app as different repositories)."""
     url = (url or "").strip()
     if not url:
         return None
@@ -143,7 +164,11 @@ def normalize_remote(url):
     url = url.rstrip("/")
     if url.endswith(".git"):
         url = url[:-4]
-    return url.lower()
+    host, _, path = url.partition("/")
+    host = host.lower()
+    if host in CASE_INSENSITIVE_HOSTS:
+        path = path.lower()
+    return host + ("/" + path if path else "")
 
 
 def machine_id():

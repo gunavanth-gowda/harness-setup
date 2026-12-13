@@ -5,7 +5,7 @@ import re
 import shutil
 from pathlib import Path
 
-from ..core import (SELF_MARKETPLACE, git_remote, item, load_json, normalize_remote,
+from ..core import (SELF_MARKETPLACE, git_remote, item, load_json_checked as load_json, normalize_remote,
                     project_key, redact_args, redact_url, redact_values, skip, source_id,
                     tree_digest, unsafe_links)
 

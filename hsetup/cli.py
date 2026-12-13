@@ -51,24 +51,26 @@ def cmd_projects(a):
     emit(adapters.get(a.harness).project_candidates())
 
 
-def _capture(adapter, kinds, project_paths):
+def _capture(adapter, kinds, project_paths, existing=()):
     global_items = [it for it in adapter.capture_global() if it["kind"] in kinds]
-    chosen = {}
+    selected = {}
     for cand in adapter.project_candidates():
         if project_paths == "all" or cand["path"] in project_paths:
-            items = [it for it in adapter.capture_project(cand["path"]) if it["kind"] in kinds]
-            if items:
-                chosen.setdefault(cand["key"], []).append((cand, items))
+            selected.setdefault(cand["key"], []).append(cand)
     projects = {}
-    for key, found in chosen.items():
-        if len(found) > 1:  # two checkouts of one repo: don't guess which one is "the" project
-            paths = ", ".join(c["path"] for c, _ in found)
-            for c, _ in found:
+    for key, cands in selected.items():
+        if len(cands) > 1:  # several checkouts of one repo (empty or not): never guess which one counts
+            paths = ", ".join(c["path"] for c in cands)
+            for c in cands:
                 core.skip("project", c["path"], "several checkouts of the same repository (%s); "
                           "pick one with --projects <path>" % paths)
             continue
-        cand, items = found[0]
-        projects[key] = {"name": cand["name"], "remote": cand["remote"], "items": items}
+        cand = cands[0]
+        items = [it for it in adapter.capture_project(cand["path"]) if it["kind"] in kinds]
+        # an empty result still replaces an earlier capture (or a checkout the user picked by name),
+        # so a removed setting can't linger in the repo as a stale capture
+        if items or project_paths != "all" or key in existing:
+            projects[key] = {"name": cand["name"], "remote": cand["remote"], "items": items}
     return global_items, projects
 
 
@@ -90,7 +92,12 @@ def do_backup(harness, scope_override=None, projects=None, message=None):
     project_paths = "all" if chosen == "all" else set(chosen)
     dr.pull()
     core.SKIPPED.clear()
-    global_items, proj = _capture(adapter, kinds, project_paths)
+    core.UNREADABLE.clear()
+    existing = dr.captured_project_keys(dr.data_dir(), state["machine_id"], harness)
+    global_items, proj = _capture(adapter, kinds, project_paths, existing)
+    if core.UNREADABLE:  # an unparsable config would be recorded as "nothing there" and later deleted elsewhere
+        raise SystemExit("can't read %s (invalid syntax?); nothing was backed up. Fix or restore it first."
+                         % ", ".join(sorted(set(core.UNREADABLE))))
     dr.write_capture(dr.data_dir(), state, harness, global_items, proj, kinds=kinds,
                      skipped=core.SKIPPED)
     pushed = dr.commit_push(message or "backup: %s/%s" % (state["machine_id"], harness))

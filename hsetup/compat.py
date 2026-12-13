@@ -11,6 +11,7 @@ import re
 import subprocess
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 from . import adapters
 from .core import it_cache_key, needs_secrets
@@ -23,10 +24,13 @@ MARKETPLACES = {"claude": [".claude-plugin/marketplace.json"],
                 "codex": [".agents/plugins/marketplace.json", ".claude-plugin/marketplace.json"]}
 
 
-def gh_fetch(repo, path):
-    """Return file text from a GitHub repo, or None if it doesn't exist / can't be read."""
+def gh_fetch(repo, path, ref=None):
+    """Return file text from a GitHub repo (at `ref` if given), or None if it doesn't exist / can't be read."""
+    endpoint = "repos/%s/contents/%s" % (repo, path)
+    if ref:
+        endpoint += "?ref=" + quote(ref, safe="")
     try:
-        r = subprocess.run(["gh", "api", "repos/%s/contents/%s" % (repo, path),
+        r = subprocess.run(["gh", "api", endpoint,
                             "-H", "Accept: application/vnd.github.raw"],
                            capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.SubprocessError):
@@ -59,8 +63,13 @@ def check_plugin(it, target, fetch=gh_fetch):
     repo = github_repo(it.get("source"))
     if not repo:
         return UNCERTAIN, "marketplace is not on GitHub; check its docs", None
+    ref = (it.get("source") or {}).get("ref")
+
+    def fetch_(repo_, path_):  # the verdict must describe the ref that will actually be installed
+        return fetch(repo_, path_, ref) if ref and repo_ == repo else fetch(repo_, path_)
+
     for mpath in MARKETPLACES[target]:
-        text = fetch(repo, mpath)
+        text = fetch_(repo, mpath)
         if not text:
             continue
         try:
@@ -79,7 +88,7 @@ def check_plugin(it, target, fetch=gh_fetch):
             if src.get("source") == "github" and src.get("repo"):
                 sub_repo, sub_path = src["repo"], src.get("path") or ""
         url = "https://github.com/%s" % sub_repo
-        if fetch(sub_repo, _join(sub_path, MANIFEST[target])):
+        if fetch_(sub_repo, _join(sub_path, MANIFEST[target])):
             return VIABLE, "%s manifest found" % target, {"url": url, "quote": _join(sub_path, MANIFEST[target])}
         if target == "codex" and mpath.startswith(".claude-plugin"):
             return (UNCERTAIN, "Claude-format plugin only; Codex loads its skills but hooks/agents may not work",
