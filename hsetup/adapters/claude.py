@@ -148,7 +148,7 @@ def project_candidates():
             continue
         remote = git_remote(p)
         out.append({"path": str(p), "name": p.name, "remote": normalize_remote(remote),
-                    "key": project_key(remote, p.name)})
+                    "key": project_key(remote, p.name, path=str(p))})
     return out
 
 

@@ -50,11 +50,13 @@ Compatibility verdicts are cached in your private repo, so your second laptop do
 | Global instructions | `CLAUDE.md` | `AGENTS.md` | ✅ translated (`@imports` dropped, noted) |
 | Settings, hooks, permissions | ✅ | report only | ❌ harness-specific |
 | Auto-memory (opt-in) | ✅ | ✅ | ❌ stays within one harness |
-| Per-project personal files | `.claude/settings.local.json`, `CLAUDE.local.md`, per-project MCP | — | matched across machines by **git remote** |
+| Per-project personal files | `.claude/settings.local.json`, `CLAUDE.local.md`, per-project MCP | — | matched across machines by **git remote**; folders without one are mapped by you with `--project-key` |
 
 **Private by construction:** the tool refuses a data repo that isn't private, re-checks before every backup, and confirms the local clone pushes to that exact repo. Skills containing symlinks that point outside their folder are skipped and reported, never copied.
 
 **Replace is guarded:** it deletes only what every selected source explicitly captured (a missing, partial or old capture never counts as "you removed it"), makes a verified local recovery copy of everything it will delete or overwrite, and rolls a failed step back. Compatibility verdicts are bound to the exact marketplace source, ref and version, and a plugin never installs through a same-named marketplace registered from somewhere else.
+
+**Projects never get mixed up:** a project's ID is its repo name plus a hash of its full canonical git remote, so different remotes can't collide and one checkout can't overwrite another. Folders without a remote get a per-machine, per-path ID and are only linked to a stored project when you say so. Older-format captures are never matched silently.
 
 **Never stored:** API keys, tokens, env values, headers, URL credentials and secret-looking arguments. They are saved as `<SET-ME:NAME>` placeholders and you fill them in on the target. OAuth sessions, caches and history are never stored either. Account-level connectors (e.g. claude.ai Gmail/Drive) can't be synced, so restore lists them as manual steps.
 

@@ -29,7 +29,11 @@ and the plan lists what was overridden.
 
 - Scope: default is what this harness backs up; offer to change it (`--scope`, same values as setup).
 - Project: if the current directory is a project the user cares about, ask whether to also bring in
-  that project's personal setup (`--project <path>`). Projects are matched across machines by git remote.
+  that project's personal setup (`--project <path>`). Projects with a git remote are matched across
+  machines by that remote. A folder with no remote is never matched automatically: if `plan` asks for
+  `--project-key`, run `hsetup project-captures --name <folder>`, show the user the candidates
+  (name, machine, captures), and let THEM pick the one that is the same project. Same for an
+  "older-format capture" message: confirm with the user before passing that key.
 - Mode:
   - **Add-on (recommended)**: install only what's missing; never removes anything.
   - **Replace**: also removes local items, within the chosen scope only, that aren't in the

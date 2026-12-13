@@ -78,8 +78,18 @@ class TestCore(unittest.TestCase):
     def test_remotes(self):
         for url in ("git@github.com:O/R.git", "https://github.com/o/r", "https://user@github.com/o/r.git/"):
             self.assertEqual(normalize_remote(url), "github.com/o/r")
-        self.assertEqual(project_key(None, "x"), "local__x")
-        self.assertEqual(project_key("git@github.com:o/r.git", "x"), "github.com__o__r")
+        self.assertEqual(project_key("git@github.com:O/R.git", "x"), project_key("https://github.com/o/r", "y"))
+        self.assertTrue(project_key("git@github.com:o/r.git", "x").startswith("r-"))
+
+    def test_project_keys_do_not_alias(self):
+        # the old `/` -> `__` rewrite made these two distinct remotes the same key
+        self.assertNotEqual(project_key("https://h.example/a/b__c", "x"), project_key("https://h.example/a__b/c", "x"))
+        # same folder name, different checkouts or machines: never the same remote-less key
+        k = lambda path, machine: project_key(None, "app", path=path, machine=machine)
+        self.assertNotEqual(k("/w/one/app", "m1"), k("/w/two/app", "m1"))
+        self.assertNotEqual(k("/w/one/app", "m1"), k("/w/one/app", "m2"))
+        self.assertEqual(k("/w/one/app", "m1"), k("/w/one/app", "m1"))
+        self.assertTrue(k("/w/one/app", "m1").startswith("local-app-"))
 
 
 class TestRedaction(Sandbox):
@@ -196,6 +206,67 @@ class TestDestination(Sandbox):
              mock.patch.object(dr, "_identity", return_value=["-c", "user.name=t", "-c", "user.email=t@t"]):
             with self.assertRaises(SystemExit):
                 dr.commit_push("x")
+
+
+class TestProjectIdentity(Sandbox):
+    def repo(self, name, remote=None):
+        import subprocess
+        d = self.tmp / "work" / name
+        d.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(d)], check=True)
+        if remote:
+            subprocess.run(["git", "-C", str(d), "remote", "add", "origin", remote], check=True)
+        self.write(d / "CLAUDE.local.md", "notes for %s\n" % d)
+        return d
+
+    def test_two_checkouts_of_one_remote_do_not_overwrite_each_other(self):
+        from hsetup import cli
+        a = self.repo("a", "https://github.com/o/app.git")
+        b = self.repo("b", "git@github.com:o/app.git")
+        self.write(self.tmp / "claude.json", {"projects": {str(a): {}, str(b): {}}})
+        core.SKIPPED.clear()
+        _, projects = cli._capture(adapters.claude, {"instructions"}, "all")
+        self.assertEqual(len(projects), 1)
+        self.assertEqual([s["kind"] for s in core.SKIPPED], ["project"])
+
+    def test_same_named_remoteless_folders_get_distinct_keys(self):
+        a = self.repo("one-app"); b = self.repo("two-app")
+        c = self.tmp / "work" / "x" / "app"; c.mkdir(parents=True); self.write(c / "CLAUDE.local.md", "x")
+        d = self.tmp / "work" / "y" / "app"; d.mkdir(parents=True); self.write(d / "CLAUDE.local.md", "y")
+        self.write(self.tmp / "claude.json", {"projects": {str(c): {}, str(d): {}}})
+        keys = [x["key"] for x in adapters.claude.project_candidates()]
+        self.assertEqual(len(keys), 2)
+        self.assertEqual(len(set(keys)), 2)
+
+    def test_index_refuses_to_reassign_a_key_to_another_remote(self):
+        item_ = item("instructions", "CLAUDE.local.md", payload={"text": "x"})
+        dr.write_capture(self.root, {"machine_id": "m-1"}, "claude", [],
+                         {"k": {"name": "n", "remote": "github.com/o/a", "items": [item_]}})
+        with self.assertRaises(SystemExit):
+            dr.write_capture(self.root, {"machine_id": "m-1"}, "claude", [],
+                             {"k": {"name": "n", "remote": "github.com/o/b", "items": [item_]}})
+
+    def test_restore_never_guesses_which_stored_project_a_folder_is(self):
+        from hsetup import cli
+        root = dr.data_dir()
+        legacy = item("instructions", "CLAUDE.local.md", payload={"text": "old"})
+        dr.write_capture(root, {"machine_id": "m-1"}, "claude", [],
+                         {"github.com__o__r": {"name": "r", "remote": "github.com/o/r", "items": [legacy]},
+                          "local-app-1": {"name": "app", "remote": None, "items": [legacy]}})
+        srcs = [("m-1", "claude")]
+        bare = self.repo("app")                                    # no remote: must be mapped explicitly
+        with self.assertRaises(SystemExit) as cm:
+            cli.resolve_project_key(str(bare), None, srcs)
+        self.assertIn("--project-key", str(cm.exception))
+        self.assertIn("local-app-1", str(cm.exception))
+        self.assertEqual(cli.resolve_project_key(str(bare), "local-app-1", srcs), "local-app-1")
+        with self.assertRaises(SystemExit):
+            cli.resolve_project_key(str(bare), "nonexistent", srcs)
+        old = self.repo("r", "https://github.com/o/r.git")         # only an old-format capture exists
+        with self.assertRaises(SystemExit) as cm:
+            cli.resolve_project_key(str(old), None, srcs)
+        self.assertIn("older-format", str(cm.exception))
+        self.assertEqual(cli.resolve_project_key(str(old), "github.com__o__r", srcs), "github.com__o__r")
 
 
 class TestCapture(Sandbox):

@@ -232,8 +232,14 @@ def write_capture(root, machine, harness, global_items, projects=None, kinds=Non
     _write_items(base / "global", global_items, meta)
     index = load_json(root / "projects.json")
     for key, proj in (projects or {}).items():
+        known = index.get(key)
+        if known and known.get("remote") != proj.get("remote"):
+            raise SystemExit("project key %s already belongs to a different project (%s vs %s); "
+                             "refusing to overwrite it" % (key, known.get("remote"), proj.get("remote")))
         _write_items(base / "projects" / key, proj["items"], dict(meta, project=key))
         index[key] = {"name": proj["name"], "remote": proj.get("remote")}
+        if not proj.get("remote"):
+            index[key]["machine"] = machine["machine_id"]  # remote-less: belongs to this machine only
     if index:
         dump_json(root / "projects.json", index)
     mfile = root / "machines" / machine["machine_id"] / "machine.json"
@@ -285,6 +291,20 @@ def load_meta(root, machine, harness, project=None):
     data = load_json(inv)
     kinds = data.get("kinds")
     return {"exists": bool(data), "kinds": set(kinds) if isinstance(kinds, list) else None}
+
+
+def project_captures(root, key):
+    """Every (machine, harness) that has a capture for this project key."""
+    return [(p.parents[2].name, p.parents[1].name)
+            for p in sorted(Path(root).glob("machines/*/*/projects/%s/inventory.json" % key))]
+
+
+def project_index(root):
+    """key -> {name, remote, machine?, captures: [machine/harness, ...]} for the whole repo."""
+    out = {}
+    for key, info in load_json(Path(root) / "projects.json").items():
+        out[key] = dict(info, captures=["%s/%s" % c for c in project_captures(root, key)])
+    return out
 
 
 def resolve_sources(root, spec):

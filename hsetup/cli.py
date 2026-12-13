@@ -8,7 +8,8 @@ from pathlib import Path
 from . import adapters, plan as planmod
 from . import datarepo as dr
 from . import core
-from .core import cache_key, fingerprint, git_remote, item_id, load_json, now, project_key
+from .core import (cache_key, fingerprint, git_remote, item_id, legacy_project_key, load_json, now,
+                   project_key)
 
 
 def emit(obj):
@@ -52,12 +53,18 @@ def cmd_projects(a):
 
 def _capture(adapter, kinds, project_paths):
     global_items = [it for it in adapter.capture_global() if it["kind"] in kinds]
-    projects = {}
+    projects, owner = {}, {}
     for cand in adapter.project_candidates():
         if project_paths == "all" or cand["path"] in project_paths:
             items = [it for it in adapter.capture_project(cand["path"]) if it["kind"] in kinds]
-            if items:
-                projects[cand["key"]] = {"name": cand["name"], "remote": cand["remote"], "items": items}
+            if not items:
+                continue
+            if cand["key"] in owner:  # two checkouts of one remote: never let one overwrite the other
+                core.skip("project", cand["path"], "same repository as %s (already captured); "
+                          "only one checkout per repository is stored" % owner[cand["key"]])
+                continue
+            owner[cand["key"]] = cand["path"]
+            projects[cand["key"]] = {"name": cand["name"], "remote": cand["remote"], "items": items}
     return global_items, projects
 
 
@@ -97,6 +104,13 @@ def cmd_backup(a):
     emit(do_backup(a.harness, a.scope, projects, a.message))
 
 
+def cmd_project_captures(a):
+    require_repo()
+    dr.pull()
+    idx = dr.project_index(dr.data_dir())
+    emit({k: v for k, v in sorted(idx.items()) if not a.name or v.get("name") == a.name})
+
+
 def cmd_sources(a):
     require_repo()
     dr.pull()
@@ -111,9 +125,35 @@ def _build(a):
     project, project_path = None, None
     if a.project:
         project_path = str(Path(a.project).resolve())
-        remote = git_remote(project_path)
-        project = project_key(remote, Path(project_path).name)
+        project = resolve_project_key(project_path, a.project_key, sources)
     return planmod.build(dr.data_dir(), a.harness, sources, kinds, a.mode, project, project_path)
+
+
+def resolve_project_key(project_path, explicit, sources):
+    """Which stored project does this local folder correspond to? Never guess."""
+    root = dr.data_dir()
+    index = dr.project_index(root)
+    name = Path(project_path).name
+    if explicit:
+        if explicit not in index:
+            raise SystemExit("no stored project %r; run `hsetup project-captures`" % explicit)
+        return explicit
+    remote = git_remote(project_path)
+    if not remote:
+        hints = [k for k, v in index.items() if v.get("name") == name]
+        raise SystemExit("%s has no git remote, so it can't be matched across machines automatically.\n"
+                         "Pick the stored project it corresponds to and pass --project-key <key>.\n"
+                         "Candidates named %r: %s\n(`hsetup project-captures` lists everything.)"
+                         % (project_path, name, ", ".join(hints) or "none"))
+    key = project_key(remote, name)
+    if any(c in sources for c in dr.project_captures(root, key)) or not index:
+        return key
+    legacy = legacy_project_key(remote, name)
+    if legacy in index:
+        raise SystemExit("found only an older-format capture %s for this repository. Old keys could match "
+                         "an unrelated project, so confirm it is the same one and re-run with "
+                         "--project-key %s" % (legacy, legacy))
+    return key  # nothing stored for it; the plan reports "no capture" (replace refuses, add-on adds nothing)
 
 
 def cmd_plan(a):
@@ -207,6 +247,8 @@ def main(argv=None):
     s.add_argument("--projects", help="all | none | comma list of project paths")
     s.add_argument("--message"); s.set_defaults(fn=cmd_backup)
     sub.add_parser("sources", help="list every capture in the data repo").set_defaults(fn=cmd_sources)
+    s = sub.add_parser("project-captures", help="stored projects and which captures hold them")
+    s.add_argument("--name", help="only projects with this folder name"); s.set_defaults(fn=cmd_project_captures)
     for name, fn, hlp in (("plan", cmd_plan, "build a restore plan (writes a run dir)"),
                           ("status", cmd_status, "what's missing / extra / not viable here")):
         s = sub.add_parser(name, help=hlp); s.add_argument("--harness", **H)
@@ -214,6 +256,8 @@ def main(argv=None):
                        help="all | machine | machine/harness, comma separated")
         s.add_argument("--mode", choices=("add", "replace"), default="add")
         s.add_argument("--project", help="local project path to restore project-level setup into")
+        s.add_argument("--project-key", help="stored project to use (required for folders with no git "
+                                             "remote, or to confirm an old-format capture)")
         s.add_argument("--scope"); s.set_defaults(fn=fn)
     s = sub.add_parser("show", help="print a plan"); s.add_argument("run_dir")
     s.add_argument("--actions", action="store_true"); s.set_defaults(fn=cmd_show)

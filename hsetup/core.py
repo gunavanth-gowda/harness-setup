@@ -145,7 +145,32 @@ def normalize_remote(url):
     return url.lower()
 
 
-def project_key(remote, folder_name):
+def machine_id():
+    return load_json(hsetup_home() / "state.json").get("machine_id")
+
+
+def _slug(text):
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:40] or "project"
+
+
+def project_key(remote, folder_name, path=None, machine=None):
+    """A stable, collision-resistant ID for a project.
+
+    With a git remote: `<repo-name>-<hash of the canonical remote>`, so the same project matches
+    across machines whatever the local path, and distinct remotes can never alias (the hash covers
+    the whole remote, not a lossy rewrite of it).
+    Without one: `local-<name>-<hash of machine+path>`. That is unique per checkout and is NEVER
+    matched across machines automatically; the user maps it explicitly with --project-key."""
+    rem = normalize_remote(remote)
+    if rem:
+        ident, name, prefix = "remote:" + rem, rem.rsplit("/", 1)[-1], ""
+    else:
+        ident, name, prefix = "local:%s:%s" % (machine or machine_id() or "?", path or folder_name), folder_name, "local-"
+    return "%s%s-%s" % (prefix, _slug(name), hashlib.sha256(ident.encode()).hexdigest()[:10])
+
+
+def legacy_project_key(remote, folder_name):
+    """The pre-hash format. Only used to recognise old captures and ask the user to confirm them."""
     base = normalize_remote(remote) or "local/" + folder_name
     return base.replace("/", "__")
 
