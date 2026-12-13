@@ -1,0 +1,14 @@
+{
+  "name": "harness-setup",
+  "description": "harness-setup: carry your AI-harness setup across machines, harnesses and projects",
+  "owner": {
+    "name": "gunavanth-gowda"
+  },
+  "plugins": [
+    {
+      "name": "harness-setup",
+      "source": "./",
+      "description": "Back up and restore your AI-harness setup across machines, harnesses and projects"
+    }
+  ]
+}

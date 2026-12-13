@@ -1,0 +1,226 @@
+"""hsetup — command line used by the skills in every harness. Run `hsetup -h`."""
+import argparse
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+from . import adapters, plan as planmod
+from . import datarepo as dr
+from .core import fingerprint, git_remote, item_id, load_json, now, project_key
+
+
+def emit(obj):
+    print(json.dumps(obj, indent=2) if not isinstance(obj, str) else obj)
+
+
+def require_repo():
+    state = dr.load_state()
+    if not state.get("repo") or not (dr.data_dir() / dr.MARKER).exists():
+        raise SystemExit("not connected to a data repo yet; run the setup skill (hsetup connect)")
+    return state
+
+
+def scoped_kinds(state, harness, override=None):
+    scope = override.split(",") if override else state.get("scope", {}).get(harness, dr.DEFAULT_SCOPE)
+    return scope, dr.kinds_for(scope)
+
+
+# ---------- commands ----------
+
+def cmd_doctor(a):
+    emit({"gh": dr.gh_ready(), "github_user": dr.gh_user() or None,
+          "harnesses": {n: m.detect() for n, m in adapters.ADAPTERS.items()},
+          "state": dr.load_state() or None, "suggested_name": dr.suggest_name(),
+          "data_repo": str(dr.data_dir())})
+
+
+def cmd_repo_check(a):
+    emit(dr.repo_check(a.repo))
+
+
+def cmd_connect(a):
+    dr.ensure_machine(a.nickname)
+    status = dr.connect(a.repo, create=a.create, wipe=a.wipe)
+    emit({"connected": a.repo, "was": status, "machine": dr.load_state()["machine_id"]})
+
+
+def cmd_projects(a):
+    emit(adapters.get(a.harness).project_candidates())
+
+
+def _capture(adapter, kinds, project_paths):
+    global_items = [it for it in adapter.capture_global() if it["kind"] in kinds]
+    projects = {}
+    for cand in adapter.project_candidates():
+        if project_paths == "all" or cand["path"] in project_paths:
+            items = [it for it in adapter.capture_project(cand["path"]) if it["kind"] in kinds]
+            if items:
+                projects[cand["key"]] = {"name": cand["name"], "remote": cand["remote"], "items": items}
+    return global_items, projects
+
+
+def drift_hash(items):
+    blob = json.dumps(sorted((item_id(i), fingerprint(i)) for i in items if i["kind"] != "memory"))
+    return hashlib.sha256(blob.encode()).hexdigest()[:16]
+
+
+def do_backup(harness, scope_override=None, projects=None, message=None):
+    state = require_repo()
+    adapter = adapters.get(harness)
+    scope, kinds = scoped_kinds(state, harness, scope_override)
+    if scope_override:
+        state.setdefault("scope", {})[harness] = scope
+    if projects is not None:
+        state.setdefault("projects", {})[harness] = projects
+    chosen = state.get("projects", {}).get(harness, [])
+    project_paths = "all" if chosen == "all" else set(chosen)
+    dr.pull()
+    global_items, proj = _capture(adapter, kinds, project_paths)
+    dr.write_capture(dr.data_dir(), state, harness, global_items, proj)
+    pushed = dr.commit_push(message or "backup: %s/%s" % (state["machine_id"], harness))
+    state.setdefault("harnesses", {})[harness] = {"last_backup": now(), "hash": drift_hash(global_items)}
+    dr.save_state(state)
+    return {"machine": state["machine_id"], "harness": harness, "scope": scope,
+            "items": len(global_items), "projects": sorted(proj), "pushed": pushed}
+
+
+def cmd_backup(a):
+    projects = None
+    if a.projects:
+        projects = "all" if a.projects == "all" else ([] if a.projects == "none"
+                                                      else [str(Path(p).resolve()) for p in a.projects.split(",")])
+    emit(do_backup(a.harness, a.scope, projects, a.message))
+
+
+def cmd_sources(a):
+    require_repo()
+    dr.pull()
+    emit(dr.list_sources(dr.data_dir()))
+
+
+def _build(a):
+    state = require_repo()
+    dr.pull()
+    _, kinds = scoped_kinds(state, a.harness, a.scope)
+    sources = dr.resolve_sources(dr.data_dir(), a.source)
+    project, project_path = None, None
+    if a.project:
+        project_path = str(Path(a.project).resolve())
+        remote = git_remote(project_path)
+        project = project_key(remote, Path(project_path).name)
+    return planmod.build(dr.data_dir(), a.harness, sources, kinds, a.mode, project, project_path)
+
+
+def cmd_plan(a):
+    plan = _build(a)
+    run_dir = planmod.write_run(plan)
+    dr.commit_push("compat: verdicts for %s" % a.harness, push=False)  # pushed with the next backup
+    by = planmod.summary(plan)
+    emit({"run_dir": str(run_dir), "counts": {k: len(v) for k, v in by.items()},
+          "removals": len(plan["removals"]),
+          "uncertain": [{"id": e["id"], "reason": e["reason"], "origin": e["origin"]}
+                        for e in by.get("uncertain", [])]})
+    print(planmod.render(plan), file=sys.stderr)
+
+
+def cmd_show(a):
+    plan = load_json(Path(a.run_dir) / "plan.json")
+    print(planmod.render(plan))
+    if a.actions:
+        for e in plan["removals"] + [e for e in plan["items"] if e.get("actions")]:
+            print("%s [%s]" % (e["id"], e.get("bucket", "remove")))
+            for act in e["actions"]:
+                print("    " + planmod.describe(act))
+
+
+def cmd_status(a):
+    plan = _build(a)
+    dr.commit_push("compat: verdicts for %s" % a.harness, push=False)
+    by = planmod.summary(plan)
+    emit({"missing_here": [e["id"] for e in by.get("viable", []) + by.get("uncertain", [])],
+          "not_viable_here": [{"id": e["id"], "reason": e["reason"]} for e in by.get("not_viable", [])],
+          "differs": [e["id"] for e in by.get("kept_local", [])],
+          "only_here": plan["extra_local"], "present": len(plan["present"])})
+
+
+def cmd_verdict(a):
+    require_repo()
+    dr.compat_record(dr.data_dir(), a.harness, a.item, a.verdict, a.reason,
+                     {"url": a.url, "quote": a.quote}, a.version)
+    dr.commit_push("compat: %s on %s" % (a.item, a.harness), push=False)
+    emit({"recorded": a.item, "verdict": a.verdict})
+
+
+def cmd_apply(a):
+    plan = load_json(Path(a.run_dir) / "plan.json")
+    uncertain = [] if a.uncertain in (None, "none") else a.uncertain.split(",")
+    backup = lambda: do_backup(plan["target"], message="backup before replace on %s" % now())
+    results = planmod.execute(a.run_dir, uncertain, backup=backup, root=dr.data_dir())
+    after = do_backup(plan["target"], message="backup after restore") if not a.no_backup else None
+    emit(dict(results, backup_after=after))
+
+
+def cmd_drift(a):
+    state = dr.load_state()
+    h = state.get("harnesses", {}).get(a.harness)
+    if not state.get("repo") or not h:
+        return
+    try:
+        _, kinds = scoped_kinds(state, a.harness)
+        current = drift_hash([i for i in adapters.get(a.harness).capture_global() if i["kind"] in kinds])
+    except Exception:  # a session-start hook must never get in the way
+        return
+    if current != h.get("hash"):
+        print("harness-setup: your %s setup changed since the last backup (%s). "
+              "Run the harness-setup backup skill to save it." % (a.harness, h.get("last_backup")))
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="hsetup", description=__doc__)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    H = dict(required=True, choices=sorted(adapters.ADAPTERS), help="harness you are running in")
+
+    sub.add_parser("doctor", help="environment check (gh, harnesses, state)").set_defaults(fn=cmd_doctor)
+    s = sub.add_parser("repo-check", help="missing | empty | ours | foreign"); s.add_argument("repo")
+    s.set_defaults(fn=cmd_repo_check)
+    s = sub.add_parser("connect", help="create/adopt the private data repo and clone it")
+    s.add_argument("repo"); s.add_argument("--nickname"); s.add_argument("--create", action="store_true")
+    s.add_argument("--wipe", action="store_true", help="DESTRUCTIVE: clear an unrelated repo first")
+    s.set_defaults(fn=cmd_connect)
+    s = sub.add_parser("projects", help="projects this harness knows about"); s.add_argument("--harness", **H)
+    s.set_defaults(fn=cmd_projects)
+    s = sub.add_parser("backup", help="capture this harness on this machine and push")
+    s.add_argument("--harness", **H)
+    s.add_argument("--scope", help="comma list of: " + ",".join(dr.CATEGORIES))
+    s.add_argument("--projects", help="all | none | comma list of project paths")
+    s.add_argument("--message"); s.set_defaults(fn=cmd_backup)
+    sub.add_parser("sources", help="list every capture in the data repo").set_defaults(fn=cmd_sources)
+    for name, fn, hlp in (("plan", cmd_plan, "build a restore plan (writes a run dir)"),
+                          ("status", cmd_status, "what's missing / extra / not viable here")):
+        s = sub.add_parser(name, help=hlp); s.add_argument("--harness", **H)
+        s.add_argument("--from", dest="source", default="all",
+                       help="all | machine | machine/harness, comma separated")
+        s.add_argument("--mode", choices=("add", "replace"), default="add")
+        s.add_argument("--project", help="local project path to restore project-level setup into")
+        s.add_argument("--scope"); s.set_defaults(fn=fn)
+    s = sub.add_parser("show", help="print a plan"); s.add_argument("run_dir")
+    s.add_argument("--actions", action="store_true"); s.set_defaults(fn=cmd_show)
+    s = sub.add_parser("verdict", help="record a documentation-backed compatibility verdict")
+    s.add_argument("--harness", **H); s.add_argument("--item", required=True)
+    s.add_argument("--verdict", required=True, choices=("viable", "uncertain", "not_viable"))
+    s.add_argument("--reason", required=True); s.add_argument("--url"); s.add_argument("--quote")
+    s.add_argument("--version"); s.set_defaults(fn=cmd_verdict)
+    s = sub.add_parser("apply", help="run a plan in one batch (the single approval)")
+    s.add_argument("run_dir"); s.add_argument("--uncertain", help="all | none | comma list of item ids")
+    s.add_argument("--no-backup", action="store_true", help="skip the backup after restoring")
+    s.set_defaults(fn=cmd_apply)
+    s = sub.add_parser("drift", help="one-line nudge if setup changed since last backup")
+    s.add_argument("--harness", **H); s.set_defaults(fn=cmd_drift)
+
+    a = p.parse_args(argv)
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

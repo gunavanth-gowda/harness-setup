@@ -1,0 +1,17 @@
+{
+  "description": "harness-setup: one-line reminder when this Codex setup changed since the last backup",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${PLUGIN_ROOT}/bin/hsetup\" drift --harness codex 2>/dev/null || python \"${PLUGIN_ROOT}/bin/hsetup\" drift --harness codex 2>/dev/null || true"
+          }
+        ],
+        "id": "harness-setup:drift"
+      }
+    ]
+  }
+}
