@@ -44,7 +44,7 @@ def neutral_source(src):
     if kind == "github":
         return {"type": "github", "repo": src.get("repo"), "ref": src.get("ref")}
     if kind in ("git", "url"):
-        return {"type": "git", "url": redact_url(src.get("url") or ""), "ref": src.get("ref")}
+        return {"type": "git", "url": redact_url(src["url"]) if src.get("url") else None, "ref": src.get("ref")}
     if kind in ("directory", "file"):
         return {"type": "local", "path": src.get("path")}
     return {"type": "unknown", "raw": src} if src else None
@@ -254,8 +254,11 @@ def known_marketplaces():
 
 def recovery_paths(project_path=None):
     """Config files a plugin/MCP removal or replacement can change."""
-    paths = [claude_json(), home() / "settings.json", home() / "settings.local.json",
+    paths = [home() / "settings.json", home() / "settings.local.json",
              home() / "plugins" / "installed_plugins.json", home() / "plugins" / "known_marketplaces.json"]
     if project_path:
         paths.append(Path(project_path) / ".claude" / "settings.local.json")
-    return [str(p) for p in paths]
+    # ~/.claude.json is rewritten by the running session all the time, so a rollback may only put
+    # back the parts `claude mcp ...` edits, never the whole file.
+    keys = [["mcpServers"]] + ([["projects", str(project_path), "mcpServers"]] if project_path else [])
+    return [str(p) for p in paths] + [{"path": str(claude_json()), "keys": keys}]

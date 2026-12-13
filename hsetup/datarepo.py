@@ -155,10 +155,7 @@ def connect(repo, create=False, wipe=False):
             "# My harness setup\n\nPrivate backup managed by "
             "[harness-setup](https://github.com/gunavanth-gowda/harness-setup). "
             "Layout: `machines/<machine>/<harness>/{global,projects/<project>}`.\n")
-        state = load_state()
-        state["repo"] = repo
-        save_state(state)
-        commit_push("harness-setup: initialise data repo")
+        commit_push("harness-setup: initialise data repo", repo=repo)
     state = load_state()
     state["repo"] = repo
     save_state(state)
@@ -184,7 +181,7 @@ def _identity():
     return ["-c", "user.name=%s" % login, "-c", "user.email=%s@users.noreply.github.com" % login]
 
 
-def commit_push(message, push=True):
+def commit_push(message, push=True, repo=None):
     d = data_dir()
     run(["git", "add", "-A"], cwd=d)
     if subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=d).returncode == 0:
@@ -192,8 +189,9 @@ def commit_push(message, push=True):
     run(["git"] + _identity() + ["commit", "-q", "-m", message], cwd=d)
     if not push:
         return True
-    if load_state().get("repo"):
-        verify_destination()
+    target = repo or load_state().get("repo")
+    if target:
+        verify_destination(target)
     push = subprocess.run(["git", "push", "-q", "-u", "origin", "HEAD"], cwd=d,
                           capture_output=True, text=True)
     if push.returncode != 0:
@@ -220,15 +218,18 @@ def _write_items(dst, items, meta):
     dump_json(dst / "inventory.json", dict(meta, items=clean))
 
 
-def write_capture(root, machine, harness, global_items, projects=None, kinds=None):
+def write_capture(root, machine, harness, global_items, projects=None, kinds=None, skipped=None):
     """projects: {key: {"name", "remote", "items"}}. Projects not passed are kept as-is.
     `kinds` = the item kinds this capture covers. A restore may only treat an item as
     deleted when the capture explicitly covered its kind; unknown coverage means no deletes."""
     root = Path(root)
     base = root / "machines" / machine["machine_id"] / harness
     covered = sorted(set(kinds) if kinds is not None else {i["kind"] for i in global_items})
+    # items the capture deliberately left out (e.g. a skill with an escaping symlink): a restore
+    # must never read their absence as "the user removed it"
+    left_out = sorted("%s:%s" % (s["kind"], s["key"]) for s in (skipped or []) if s["kind"] != "project")
     meta = {"harness": harness, "machine": machine["machine_id"], "captured_at": now(),
-            "kinds": covered}
+            "kinds": covered, "skipped": left_out}
     index = load_json(root / "projects.json")
     for key, proj in (projects or {}).items():  # check everything first so a refusal writes nothing
         known = index.get(key)
@@ -283,15 +284,16 @@ def load_capture(root, machine, harness, project=None):
 
 
 def load_meta(root, machine, harness, project=None):
-    """{"exists": bool, "kinds": set | None}  (None = legacy/unreadable inventory, coverage unknown)"""
+    """{"exists", "kinds": set | None, "skipped": set}  (kinds None = legacy/unreadable, coverage unknown)"""
     base = Path(root) / "machines" / machine / harness
     base = base / "projects" / project if project else base / "global"
     inv = base / "inventory.json"
     if not inv.is_file():
-        return {"exists": False, "kinds": None}
+        return {"exists": False, "kinds": None, "skipped": set()}
     data = load_json(inv)
     kinds = data.get("kinds")
-    return {"exists": bool(data), "kinds": set(kinds) if isinstance(kinds, list) else None}
+    return {"exists": bool(data), "kinds": set(kinds) if isinstance(kinds, list) else None,
+            "skipped": set(data.get("skipped") or [])}
 
 
 def project_captures(root, key):

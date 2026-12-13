@@ -67,6 +67,7 @@ def build(root, target, sources, kinds, mode="add", project=None, project_path=N
     """sources: [(machine, harness)]. project: project key (with project_path the local repo)."""
     adapter = adapters.get(target)
     covered = coverage(root, sources, project, mode)
+    left_out = set().union(*[load_meta(root, m, h, project)["skipped"] for m, h in sources]) if sources else set()
     merged, overridden = merge([load_capture(root, m, h, project) for m, h in sources])
     merged = {k: v for k, v in merged.items() if v["kind"] in kinds}
     local_items = adapter.capture_project(project_path) if project else adapter.capture_global()
@@ -85,10 +86,11 @@ def build(root, target, sources, kinds, mode="add", project=None, project_path=N
             entries.append(_entry(it, "kept_local", "differs from incoming; add-on mode keeps yours"))
             continue
         bucket, reason, evidence = compat.triage(it, target, project=bool(project), cache=cache, fetch=fetch)
+        if it["kind"] == "plugin" and "(cached)" not in reason and evidence and bucket != compat.NOT_VIABLE:
+            # shared across machines: record the verdict itself, never one shaped by local state below
+            compat_record(root, target, it_cache_key(it), bucket, reason, evidence, it.get("version"))
         if it["kind"] == "plugin" and bucket != compat.NOT_VIABLE:
             bucket, reason = _marketplace_identity(it, known, bucket, reason)
-        if it["kind"] == "plugin" and "(cached)" not in reason and evidence and bucket != compat.NOT_VIABLE:
-            compat_record(root, target, it_cache_key(it), bucket, reason, evidence, it.get("version"))
         e = _entry(it, bucket, reason, evidence)
         if bucket != compat.NOT_VIABLE:
             acts = adapter.install_actions(it, it.get("_files"), project_path, known)
@@ -106,8 +108,8 @@ def build(root, target, sources, kinds, mode="add", project=None, project_path=N
         for key, it in sorted(local.items()):
             if it["kind"] in HARNESS_SPECIFIC and not same_harness_source:
                 continue  # a Codex capture can never stand in for Claude settings, and vice versa
-            if key in merged or it["kind"] not in REMOVABLE:
-                continue
+            if key in merged or it["kind"] not in REMOVABLE or key in left_out:
+                continue  # `left_out`: a capture skipped it on purpose; absence proves nothing
             if it["kind"] not in covered:
                 continue  # no source explicitly captured this kind: absence proves nothing
             acts = adapter.remove_actions(it, project_path)
@@ -258,6 +260,32 @@ def _restore(manifest, path):
     return True
 
 
+def _nested(data, keys):
+    for k in keys[:-1]:
+        data = data.get(k) if isinstance(data, dict) else None
+        if data is None:
+            return None, False
+    return (data, True) if isinstance(data, dict) else (None, False)
+
+
+def _restore_keys(backup, path, keys_list):
+    """Put back only the named (nested) keys of a JSON file, leaving everything else as it is now."""
+    before, now_ = load_json(backup), load_json(path)
+    for keys in keys_list:
+        src, found = _nested(before, keys)
+        had = found and keys[-1] in src
+        dst, ok = _nested(now_, keys)
+        if had:
+            if not ok:  # rebuild the parents
+                dst = now_
+                for k in keys[:-1]:
+                    dst = dst.setdefault(k, {})
+            dst[keys[-1]] = src[keys[-1]]
+        elif ok:
+            dst.pop(keys[-1], None)
+    Path(path).write_text(json.dumps(now_, indent=2) + "\n", encoding="utf-8")
+
+
 def _do(act):
     if "run" in act:
         r = subprocess.run(act["run"], cwd=act.get("cwd"), capture_output=True, text=True)
@@ -301,6 +329,8 @@ def execute(run_dir, uncertain=(), backup=None, root=None, recovery_paths=()):
     destructive = [s for s in steps if s[2] == "removed" or (s[3] or {}).get("replaces")]
     results = {"started": now(), "removed": [], "installed": [], "failed": [], "backup": None,
                "recovery": None}
+    partial = {r["path"]: r["keys"] for r in recovery_paths if isinstance(r, dict)}
+    recovery_paths = [r["path"] if isinstance(r, dict) else r for r in recovery_paths]
     if destructive:
         if backup is None:
             raise SystemExit("this plan deletes or overwrites local setup; a backup step is required first")
@@ -334,7 +364,19 @@ def execute(run_dir, uncertain=(), backup=None, root=None, recovery_paths=()):
         except Exception as exc:  # keep going; report every failure at the end
             failure = {"id": key, "error": str(exc)}
             if step_manifest:
-                failure["rolled_back"] = [p for p in step_manifest if _restore(step_manifest, p)]
+                restored, errors = [], []
+                for path in step_manifest:  # a failing rollback must not abort the rest of the run
+                    try:
+                        if path in partial and step_manifest[path]["existed"]:
+                            _restore_keys(step_manifest[path]["backup"], path, partial[path])
+                        else:
+                            _restore(step_manifest, path)
+                        restored.append(path)
+                    except Exception as exc2:
+                        errors.append("%s: %s" % (path, exc2))
+                failure["rolled_back"] = restored
+                if errors:
+                    failure["rollback_errors"] = errors
                 if any("run" in a for a in acts):
                     failure["note"] = ("config files were restored, but files a plugin uninstall already "
                                        "deleted are not; reinstall it, or see %s" % (run_dir / "recovery"))

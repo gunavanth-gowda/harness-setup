@@ -53,18 +53,22 @@ def cmd_projects(a):
 
 def _capture(adapter, kinds, project_paths):
     global_items = [it for it in adapter.capture_global() if it["kind"] in kinds]
-    projects, owner = {}, {}
+    chosen = {}
     for cand in adapter.project_candidates():
         if project_paths == "all" or cand["path"] in project_paths:
             items = [it for it in adapter.capture_project(cand["path"]) if it["kind"] in kinds]
-            if not items:
-                continue
-            if cand["key"] in owner:  # two checkouts of one remote: never let one overwrite the other
-                core.skip("project", cand["path"], "same repository as %s (already captured); "
-                          "only one checkout per repository is stored" % owner[cand["key"]])
-                continue
-            owner[cand["key"]] = cand["path"]
-            projects[cand["key"]] = {"name": cand["name"], "remote": cand["remote"], "items": items}
+            if items:
+                chosen.setdefault(cand["key"], []).append((cand, items))
+    projects = {}
+    for key, found in chosen.items():
+        if len(found) > 1:  # two checkouts of one repo: don't guess which one is "the" project
+            paths = ", ".join(c["path"] for c, _ in found)
+            for c, _ in found:
+                core.skip("project", c["path"], "several checkouts of the same repository (%s); "
+                          "pick one with --projects <path>" % paths)
+            continue
+        cand, items = found[0]
+        projects[key] = {"name": cand["name"], "remote": cand["remote"], "items": items}
     return global_items, projects
 
 
@@ -87,7 +91,8 @@ def do_backup(harness, scope_override=None, projects=None, message=None):
     dr.pull()
     core.SKIPPED.clear()
     global_items, proj = _capture(adapter, kinds, project_paths)
-    dr.write_capture(dr.data_dir(), state, harness, global_items, proj, kinds=kinds)
+    dr.write_capture(dr.data_dir(), state, harness, global_items, proj, kinds=kinds,
+                     skipped=core.SKIPPED)
     pushed = dr.commit_push(message or "backup: %s/%s" % (state["machine_id"], harness))
     state.setdefault("harnesses", {})[harness] = {"last_backup": now(), "hash": drift_hash(global_items)}
     dr.save_state(state)

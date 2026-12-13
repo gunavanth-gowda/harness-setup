@@ -226,15 +226,20 @@ class TestProjectIdentity(Sandbox):
         self.write(d / "CLAUDE.local.md", "notes for %s\n" % d)
         return d
 
-    def test_two_checkouts_of_one_remote_do_not_overwrite_each_other(self):
+    def test_two_checkouts_of_one_remote_are_a_conflict_not_a_coin_flip(self):
         from hsetup import cli
         a = self.repo("a", "https://github.com/o/app.git")
         b = self.repo("b", "git@github.com:o/app.git")
         self.write(self.tmp / "claude.json", {"projects": {str(a): {}, str(b): {}}})
         core.SKIPPED.clear()
         _, projects = cli._capture(adapters.claude, {"instructions"}, "all")
-        self.assertEqual(len(projects), 1)
-        self.assertEqual([s["kind"] for s in core.SKIPPED], ["project"])
+        self.assertEqual(projects, {}, "neither checkout is silently chosen")
+        self.assertEqual(sorted(s["key"] for s in core.SKIPPED), sorted([str(a), str(b)]))
+        self.assertIn("--projects", core.SKIPPED[0]["reason"])
+        core.SKIPPED.clear()
+        _, picked = cli._capture(adapters.claude, {"instructions"}, {str(a)})  # the user chose one
+        self.assertEqual(len(picked), 1)
+        self.assertEqual(core.SKIPPED, [])
 
     def test_same_named_remoteless_folders_get_distinct_keys(self):
         a = self.repo("one-app"); b = self.repo("two-app")
@@ -303,6 +308,42 @@ class TestProjectIdentity(Sandbox):
             cli.resolve_project_key(str(old), None, srcs)
         self.assertIn("older-format", str(cm.exception))
         self.assertEqual(cli.resolve_project_key(str(old), "github.com__o__r", srcs), "github.com__o__r")
+
+
+class TestSmallRegressions(Sandbox):
+    def test_connect_remembers_the_repo_only_after_the_first_push_works(self):
+        import subprocess
+        real_run = dr.run
+
+        def fake_run(cmd, cwd=None):
+            if cmd[:3] == ["gh", "repo", "clone"]:
+                Path(cmd[4]).mkdir(parents=True)
+                subprocess.run(["git", "init", "-q", cmd[4]], check=True)
+                subprocess.run(["git", "-C", cmd[4], "remote", "add", "origin", "https://github.com/me/data.git"], check=True)
+                return ""
+            return real_run(cmd, cwd=cwd)
+
+        seen = []
+
+        def failing_push(message, push=True, repo=None):
+            seen.append(dr.load_state().get("repo"))
+            raise SystemExit("push failed")
+
+        with mock.patch.object(dr, "repo_check", return_value={"status": "empty", "private": True}), \
+             mock.patch.object(dr, "run", side_effect=fake_run), \
+             mock.patch.object(dr, "commit_push", side_effect=failing_push):
+            with self.assertRaises(SystemExit):
+                dr.connect("me/data")
+        self.assertEqual(seen, [None])
+        self.assertIsNone(dr.load_state().get("repo"), "a failed first push must not look like a connection")
+
+    def test_marketplace_without_a_url_stays_none(self):
+        self.write(self.claude / "settings.json", {"enabledPlugins": {"p@m": True}})
+        self.write(self.claude / "plugins" / "known_marketplaces.json", {"m": {"source": {"source": "git"}}})
+        self.write(self.codex / "config.toml", '[marketplaces.m]\nsource_type = "git"\n[plugins."p@m"]\nenabled = true\n')
+        for adapter in (adapters.claude, adapters.codex):
+            plug = next(i for i in adapter.capture_global() if i["kind"] == "plugin")
+            self.assertIsNone(plug["source"]["url"], adapter.NAME)
 
 
 class TestCapture(Sandbox):
@@ -557,6 +598,59 @@ class TestPlanAndApply(Sandbox):
         self.assertEqual(rec["plugin:p@m|?|"]["version"], "2")
         with self.assertRaises(SystemExit):
             cli.main(["verdict", "--harness", "codex", "--item", "plugin:p@m", "--verdict", "viable", "--reason", "x"])
+
+    def test_replace_never_deletes_an_item_the_capture_skipped_on_purpose(self):
+        # `hello` is a perfectly good local skill, but the source machine skipped its own `hello`
+        # (escaping symlink) so the capture lacks it. That absence must not read as "removed".
+        dr.write_capture(self.root, {"machine_id": "work-2"}, "codex", adapters.codex.capture_global(),
+                         kinds=["skill"], skipped=[{"kind": "skill", "key": "hello", "reason": "x"}])
+        p = planmod.build(self.root, "claude", [("work-2", "codex")], {"skill"}, mode="replace",
+                          fetch=fake_fetch({}))
+        removed = {r["id"] for r in p["removals"]}
+        self.assertNotIn("skill:hello", removed)
+        self.assertIn("skill:plain", removed)                      # genuinely absent: still removable
+        meta = dr.load_meta(self.root, "work-2", "codex")
+        self.assertEqual(meta["skipped"], {"skill:hello"})
+
+    def test_shared_verdict_is_not_downgraded_by_this_machines_marketplaces(self):
+        # local marketplace `mk` has an unidentifiable source -> this machine can't confirm identity
+        self.write(self.claude / "plugins" / "known_marketplaces.json", {"mk": {"source": {"source": "weird"}}})
+        plug = item("plugin", "p@mk", source={"type": "github", "repo": "o/mk"})
+        dr.write_capture(self.root, {"machine_id": "m-9"}, "codex", [plug])
+        fetch = fake_fetch({
+            "o/mk:.claude-plugin/marketplace.json": json.dumps({"plugins": [{"name": "p", "source": "./"}]}),
+            "o/mk:.claude-plugin/plugin.json": "{}"})
+        p = planmod.build(self.root, "claude", [("m-9", "codex")], {"plugin"}, mode="add", fetch=fetch)
+        self.assertEqual(p["items"][0]["bucket"], "uncertain")     # local view: can't confirm the source
+        cached = dr.compat_load(self.root, "claude")["plugin:p@mk|github.com/o/mk|"]
+        self.assertEqual(cached["verdict"], "viable", "the shared cache keeps the real verdict")
+
+    def test_a_failing_rollback_is_reported_and_the_run_continues(self):
+        f = self.tmp / "keep.txt"; f.write_text("old")
+        out = self.tmp / "later.txt"
+        items = [{"id": "a", "kind": "setting", "bucket": "viable", "replaces": True, "actions": [
+                      {"write": str(f), "text": "new"}, {"run": [sys.executable, "-c", "raise SystemExit(1)"]}]},
+                 {"id": "b", "kind": "setting", "bucket": "viable", "actions": [{"write": str(out), "text": "x"}]}]
+        with mock.patch.object(planmod, "_restore", side_effect=OSError("locked")):
+            res = self.run_plan(items)
+        self.assertIn("locked", res["failed"][0]["rollback_errors"][0])
+        self.assertEqual(res["installed"], ["b"], "later steps still run")
+        self.assertTrue((self.tmp / "run-0" / "results.json").is_file(), "results are always written")
+
+    def test_rollback_restores_only_the_named_keys_of_a_busy_config_file(self):
+        cfg = self.tmp / "claude.json"
+        cfg.write_text(json.dumps({"mcpServers": {"a": 1}, "numStartups": 1}))
+        # the step edits mcpServers, then fails; meanwhile the live session bumped numStartups
+        edit = ("import json;p=%r;d=json.load(open(p));d['mcpServers']={};d['numStartups']=99;"
+                "json.dump(d,open(p,'w'))" % str(cfg))
+        res = self.run_plan([{"id": "mcp:a", "kind": "mcp", "bucket": "viable", "replaces": True, "actions": [
+                                  {"run": [sys.executable, "-c", edit]},
+                                  {"run": [sys.executable, "-c", "raise SystemExit(1)"]}]}],
+                            recovery_paths=[{"path": str(cfg), "keys": [["mcpServers"]]}])
+        data = json.loads(cfg.read_text())
+        self.assertEqual(data["mcpServers"], {"a": 1}, "the step's own change is rolled back")
+        self.assertEqual(data["numStartups"], 99, "unrelated session writes are left alone")
+        self.assertEqual(res["failed"][0]["rolled_back"], [str(cfg)])
 
     def conflicting_skill_plan(self):
         """Local claude has skill `hello`; the incoming (codex) capture has a different `hello`."""

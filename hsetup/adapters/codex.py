@@ -32,7 +32,7 @@ def config():
 def neutral_source(m):
     m = m or {}
     if m.get("source_type") == "git":
-        url = redact_url(m.get("source", ""))
+        url = redact_url(m["source"]) if m.get("source") else None
         return {"type": "git", "url": url, "ref": m.get("ref")}
     if m.get("source_type") == "local":
         return {"type": "local", "path": m.get("source")}
