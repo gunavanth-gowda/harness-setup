@@ -6,7 +6,14 @@ repo="${1:?usage: $0 <owner/repo>}"
 
 gh api -X PUT "repos/$repo/branches/main/protection" --input - <<JSON
 {
-  "required_status_checks": { "strict": true, "contexts": [] , "checks": [] },
+  "required_status_checks": {
+    "strict": true,
+    "checks": [
+      { "context": "test (ubuntu-latest, 3.11)" }, { "context": "test (ubuntu-latest, 3.13)" },
+      { "context": "test (macos-latest, 3.11)" },  { "context": "test (macos-latest, 3.13)" },
+      { "context": "test (windows-latest, 3.11)" }, { "context": "test (windows-latest, 3.13)" }
+    ]
+  },
   "enforce_admins": true,
   "required_pull_request_reviews": {
     "required_approving_review_count": 1,
@@ -20,5 +27,4 @@ gh api -X PUT "repos/$repo/branches/main/protection" --input - <<JSON
 }
 JSON
 
-echo "main is protected on $repo. Add the CI job names as required checks once CI has run once:"
-echo "  Settings → Branches → main → Require status checks → test (...)"
+echo "main is protected on $repo: PRs only, 1 owner review, all 6 CI jobs must pass."
