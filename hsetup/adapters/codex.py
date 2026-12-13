@@ -185,7 +185,7 @@ def known_marketplaces():
     """name -> where it really comes from (None if it can't be told)."""
     known = {name: source_id(neutral_source(m)) for name, m in (config().get("marketplaces") or {}).items()}
     for bundled in ("openai-bundled", "openai-curated", "openai-primary-runtime"):
-        known.setdefault(bundled, None)
+        known.setdefault(bundled, "bundled:" + bundled)
     return known
 
 

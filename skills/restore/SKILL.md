@@ -87,6 +87,9 @@ Use `hsetup show <run_dir> --actions` if the user wants the exact commands.
 This one command does everything: backs up first (replace mode), removes, installs, records
 what worked, and backs up again. Do not run per-item commands yourself.
 
-Report: installed, failed (with each error), not viable. For MCP servers with `<SET-ME:NAME>`
+If `apply` exits with code 3, the restore DID happen and its results were printed; only the backup
+afterwards failed (offline?), so tell the user to run the `backup` skill later.
+
+Report: installed, failed (with each error and any `rollback_errors`), not viable. For MCP servers with `<SET-ME:NAME>`
 values, list which secrets the user must fill in and where. Tell them to restart the harness so
 new plugins load.

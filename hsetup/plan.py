@@ -1,12 +1,14 @@
 """Merge captures -> triage against this harness -> one plan -> one approved batch run."""
 import json
+import os
 import shutil
 import subprocess
 import time
 from pathlib import Path
 
 from . import adapters, compat
-from .core import fingerprint, hsetup_home, item_id, it_cache_key, load_json, dump_json, now, source_id
+from .core import (fingerprint, hsetup_home, item_id, it_cache_key, load_json, dump_json, now, source_id,
+                   unsafe_links)
 from .datarepo import compat_load, compat_record, load_capture, load_meta
 
 REMOVABLE = ("plugin", "mcp", "skill", "setting", "hook", "permission")
@@ -86,7 +88,7 @@ def build(root, target, sources, kinds, mode="add", project=None, project_path=N
             entries.append(_entry(it, "kept_local", "differs from incoming; add-on mode keeps yours"))
             continue
         bucket, reason, evidence = compat.triage(it, target, project=bool(project), cache=cache, fetch=fetch)
-        if it["kind"] == "plugin" and "(cached)" not in reason and evidence and bucket != compat.NOT_VIABLE:
+        if it["kind"] == "plugin" and "(cached)" not in reason and evidence:
             # shared across machines: record the verdict itself, never one shaped by local state below
             compat_record(root, target, it_cache_key(it), bucket, reason, evidence, it.get("version"))
         if it["kind"] == "plugin" and bucket != compat.NOT_VIABLE:
@@ -136,6 +138,8 @@ def _marketplace_identity(it, known, bucket, reason):
     if mkt not in known or src.get("type") == "local":
         return bucket, reason
     incoming, local_id = source_id(src), known[mkt]
+    if local_id and local_id.startswith("bundled:") and not incoming:
+        return bucket, reason  # the harness's own built-in marketplace; it is always registered here
     if incoming and local_id and incoming != local_id:
         return compat.NOT_VIABLE, ("marketplace %r is already registered here from %s, not %s; "
                                    "remove or rename it first" % (mkt, local_id, incoming))
@@ -260,6 +264,21 @@ def _restore(manifest, path):
     return True
 
 
+def _read_json_strict(path):
+    """{} if the file doesn't exist; RAISES if it exists but isn't valid JSON (e.g. caught mid-write
+    by the running session). Never treat unreadable as empty: writing back would wipe it."""
+    p = Path(path)
+    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+
+
+def _write_json_atomic(path, data):
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".hsetup-tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
+
+
 def _nested(data, keys):
     for k in keys[:-1]:
         data = data.get(k) if isinstance(data, dict) else None
@@ -270,7 +289,7 @@ def _nested(data, keys):
 
 def _restore_keys(backup, path, keys_list):
     """Put back only the named (nested) keys of a JSON file, leaving everything else as it is now."""
-    before, now_ = (load_json(backup) if backup else {}), load_json(path)
+    before, now_ = (_read_json_strict(backup) if backup else {}), _read_json_strict(path)
     for keys in keys_list:
         src, found = _nested(before, keys)
         had = found and keys[-1] in src
@@ -283,7 +302,7 @@ def _restore_keys(backup, path, keys_list):
             dst[keys[-1]] = src[keys[-1]]
         elif ok:
             dst.pop(keys[-1], None)
-    Path(path).write_text(json.dumps(now_, indent=2) + "\n", encoding="utf-8")
+    _write_json_atomic(path, now_)
 
 
 def _do(act):
@@ -298,13 +317,12 @@ def _do(act):
         Path(act["write"]).write_text(act["text"], encoding="utf-8")
     elif "json_set" in act or "json_del" in act:
         path = Path(act.get("json_set") or act["json_del"])
-        data = load_json(path)
+        data = _read_json_strict(path)
         if "json_set" in act:
             data[act["key"]] = act["value"]
         else:
             data.pop(act["key"], None)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        _write_json_atomic(path, data)
     elif "rmtree" in act:
         shutil.rmtree(act["rmtree"], ignore_errors=True)
 
@@ -350,8 +368,12 @@ def execute(run_dir, uncertain=(), backup=None, root=None, recovery_paths=()):
         step_manifest = None
         try:
             for act in acts:  # validate before deleting anything
-                if "copy_dir" in act and not Path(act["copy_dir"]).is_dir():
-                    raise RuntimeError("source files are missing: %s" % act["copy_dir"])
+                if "copy_dir" in act:
+                    if not Path(act["copy_dir"]).is_dir():
+                        raise RuntimeError("source files are missing: %s" % act["copy_dir"])
+                    bad = unsafe_links(act["copy_dir"])  # a capture from elsewhere may not have been checked
+                    if bad:
+                        raise RuntimeError("refusing to restore symlinks that leave the folder: %s" % "; ".join(bad[:3]))
             if key in destructive_ids:
                 # snapshot right before THIS step, so a rollback never undoes an earlier step
                 paths = [p for a in acts for p in action_paths(a)]
@@ -369,10 +391,19 @@ def execute(run_dir, uncertain=(), backup=None, root=None, recovery_paths=()):
             failure = {"id": key, "error": str(exc)}
             if step_manifest:
                 restored, errors = [], []
+                edited, whole = {}, set()
+                for a in acts:
+                    for k in ("json_set", "json_del"):
+                        if k in a:
+                            edited.setdefault(a[k], []).append([a["key"]])
+                    if "json_set" not in a and "json_del" not in a:
+                        whole.update(action_paths(a))
+                has_run = any("run" in a for a in acts)
                 for path in step_manifest:  # a failing rollback must not abort the rest of the run
+                    keys = list(edited.get(path, [])) + (partial.get(path, []) if has_run else [])
                     try:
-                        if path in partial:  # a busy file is never replaced or deleted, only its keys
-                            _restore_keys(step_manifest[path].get("backup"), path, partial[path])
+                        if keys and path not in whole:  # a busy file is never replaced, only the keys we touched
+                            _restore_keys(step_manifest[path].get("backup"), path, keys)
                         else:
                             _restore(step_manifest, path)
                         restored.append(path)

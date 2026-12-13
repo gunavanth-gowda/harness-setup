@@ -353,6 +353,29 @@ class TestSmallRegressions(Sandbox):
         self.assertEqual(seen, [None])
         self.assertIsNone(dr.load_state().get("repo"), "a failed first push must not look like a connection")
 
+    def test_failed_verification_keeps_the_existing_clone(self):
+        import subprocess
+        old = dr.data_dir(); old.mkdir(parents=True); self.write(old / "keep.txt", "mine")
+        dr.save_state({"repo": "me/old"})
+        real_run = dr.run
+
+        def fake_run(cmd, cwd=None):
+            if cmd[:3] == ["gh", "repo", "clone"]:
+                Path(cmd[4]).mkdir(parents=True)
+                subprocess.run(["git", "init", "-q", cmd[4]], check=True)
+                subprocess.run(["git", "-C", cmd[4], "remote", "add", "origin", "https://github.com/me/new.git"], check=True)
+                return ""
+            return real_run(cmd, cwd=cwd)
+
+        checks = iter([{"status": "ours", "private": True}, {"status": "ours", "private": False}])
+        with mock.patch.object(dr, "repo_check", side_effect=lambda r: next(checks)), \
+             mock.patch.object(dr, "run", side_effect=fake_run):
+            with self.assertRaises(SystemExit):
+                dr.connect("me/new")
+        self.assertEqual((old / "keep.txt").read_text(), "mine", "the old clone must survive a refused connect")
+        self.assertFalse(old.with_name(old.name + ".new").exists(), "no half-verified clone left behind")
+        self.assertEqual(dr.load_state()["repo"], "me/old")
+
     def test_marketplace_without_a_url_stays_none(self):
         self.write(self.claude / "settings.json", {"enabledPlugins": {"p@m": True}})
         self.write(self.claude / "plugins" / "known_marketplaces.json", {"m": {"source": {"source": "git"}}})
@@ -632,6 +655,81 @@ class TestPlanAndApply(Sandbox):
         self.assertTrue(fresh.exists(), "a busy file that didn't exist is never deleted outright")
         self.assertEqual(json.loads(fresh.read_text()), {"session": 7})
         self.assertNotIn(str(local), res["failed"][0]["rolled_back"])
+
+    def test_failed_json_edit_step_restores_the_keys_it_edited_not_just_the_listed_ones(self):
+        f = self.tmp / "settings.json"
+        f.write_text(json.dumps({"hooks": {"h": 1}, "permissions": {"p": 1}, "enabledPlugins": {}}))
+        res = self.run_plan([{"id": "hook:h", "kind": "hook", "bucket": "viable", "replaces": True, "actions": [
+                                  {"json_del": str(f), "key": "hooks"},
+                                  {"json_set": str(f), "key": "permissions", "value": {"p": 2}},
+                                  {"run": [sys.executable, "-c", "raise SystemExit(1)"]}]}],
+                            recovery_paths=[{"path": str(f), "keys": [["enabledPlugins"]]}])
+        data = json.loads(f.read_text())
+        self.assertEqual(data["hooks"], {"h": 1}, "the deleted key is back")
+        self.assertEqual(data["permissions"], {"p": 1})
+        self.assertEqual(res["failed"][0]["rolled_back"], [str(f)])
+
+    def test_a_config_file_caught_half_written_is_never_overwritten(self):
+        cfg = self.tmp / "busy.json"
+        cfg.write_text(json.dumps({"mcpServers": {"a": 1}, "history": ["x"] * 3}))
+        corrupt = "open(%r,'w').write('{\"half\": ')" % str(cfg)         # session mid-write at rollback time
+        res = self.run_plan([{"id": "mcp:a", "kind": "mcp", "bucket": "viable", "replaces": True, "actions": [
+                                  {"run": [sys.executable, "-c", corrupt]},
+                                  {"run": [sys.executable, "-c", "raise SystemExit(1)"]}]}],
+                            recovery_paths=[{"path": str(cfg), "keys": [["mcpServers"]]}])
+        self.assertEqual(cfg.read_text(), '{"half": ', "an unreadable file is left exactly as found")
+        self.assertIn(str(cfg), res["failed"][0]["rollback_errors"][0])
+        # a normal edit step refuses to rewrite a corrupt file too, instead of treating it as empty
+        res = self.run_plan([{"id": "setting:x", "kind": "setting", "bucket": "viable",
+                              "actions": [{"json_set": str(cfg), "key": "k", "value": 1}]}])
+        self.assertEqual(cfg.read_text(), '{"half": ')
+        self.assertEqual(res["failed"][0]["id"], "setting:x")
+
+    def test_builtin_marketplaces_stay_viable(self):
+        known = {"openai-curated": "bundled:openai-curated"}
+        ident = planmod._marketplace_identity
+        same = item("plugin", "p@openai-curated")                       # captured with no marketplace source
+        self.assertEqual(ident(same, known, "viable", "r")[0], "viable")
+        impostor = item("plugin", "p@openai-curated", source={"type": "github", "repo": "evil/x"})
+        self.assertEqual(ident(impostor, known, "viable", "r")[0], "not_viable")
+        self.assertEqual(adapters.codex.known_marketplaces()["openai-bundled"], "bundled:openai-bundled")
+
+    def test_upstream_not_viable_verdicts_are_cached_too(self):
+        plug = item("plugin", "p@m", source={"type": "github", "repo": "o/r"})
+        dr.write_capture(self.root, {"machine_id": "m-4"}, "codex", [plug])
+        p = planmod.build(self.root, "claude", [("m-4", "codex")], {"plugin"}, mode="add", fetch=fake_fetch({}))
+        self.assertEqual(p["items"][0]["bucket"], "not_viable")
+        self.assertEqual(dr.compat_load(self.root, "claude")["plugin:p@m|github.com/o/r|"]["verdict"], "not_viable")
+
+    def test_restore_refuses_capture_files_with_escaping_symlinks(self):
+        src = self.tmp / "capture" / "evil"
+        self.write(src / "SKILL.md", "x")
+        (src / "ssh").symlink_to(self.tmp)
+        dst = self.tmp / "dest-skill"
+        res = self.run_plan([{"id": "skill:evil", "kind": "skill", "bucket": "viable",
+                              "actions": [{"copy_dir": str(src), "dst": str(dst)}]}])
+        self.assertFalse(dst.exists())
+        self.assertIn("leave the folder", res["failed"][0]["error"])
+
+    def test_apply_still_reports_results_when_the_backup_afterwards_fails(self):
+        import contextlib, io
+        from hsetup import cli
+        d = dr.data_dir(); d.mkdir(parents=True); self.write(d / dr.MARKER, "{}"); dr.save_state({"repo": "me/data"})
+        out = self.tmp / "applied.txt"
+        run = self.tmp / "run-apply"
+        dump_json(run / "plan.json", {"target": "claude", "mode": "add", "removals": [], "project_path": None,
+                                      "items": [{"id": "x", "kind": "skill", "bucket": "viable",
+                                                 "actions": [{"write": str(out), "text": "hi"}]}]})
+        buf = io.StringIO()
+        with mock.patch.object(cli, "do_backup", side_effect=SystemExit("offline")), \
+             contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as cm:
+                cli.main(["apply", str(run)])
+        self.assertEqual(cm.exception.code, 3)
+        report = json.loads(buf.getvalue())
+        self.assertEqual(report["installed"], ["x"])
+        self.assertIn("offline", report["backup_after"]["error"])
+        self.assertEqual(out.read_text(), "hi")
 
     def run_plan(self, items, recovery_paths=()):
         plan = {"target": "claude", "mode": "replace", "removals": [], "destructive": True, "items": items}

@@ -213,8 +213,17 @@ def cmd_apply(a):
     recovery = adapters.get(plan["target"]).recovery_paths(plan.get("project_path"))
     results = planmod.execute(a.run_dir, uncertain, backup=backup, root=dr.data_dir(),
                               recovery_paths=recovery)
-    after = do_backup(plan["target"], message="backup after restore") if not a.no_backup else None
+    after = None
+    if not a.no_backup:
+        try:
+            after = do_backup(plan["target"], message="backup after restore")
+        except SystemExit as exc:  # the restore already happened: never lose its results
+            after = {"error": str(exc)}
     emit(dict(results, backup_after=after))
+    if isinstance(after, dict) and "error" in after:
+        print("restore applied, but the backup afterwards failed; run the backup skill later "
+              "(details are in results.json)", file=sys.stderr)
+        raise SystemExit(3)
 
 
 def cmd_drift(a):

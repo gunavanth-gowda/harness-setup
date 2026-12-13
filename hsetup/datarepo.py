@@ -104,7 +104,7 @@ def repo_check(repo):
     return {"status": "ours" if has_marker else "foreign", "private": info.get("isPrivate")}
 
 
-def verify_destination(repo=None):
+def verify_destination(repo=None, clone=None):
     """Refuse to read from / write to anything but a PRIVATE repo that is really the push target.
     Fails closed: if visibility can't be confirmed, nothing is written or pushed."""
     repo = repo or load_state().get("repo")
@@ -116,7 +116,7 @@ def verify_destination(repo=None):
     if info.get("private") is not True:
         raise SystemExit("%s is PUBLIC; a setup repo holds personal config. Make it private "
                          "(gh repo edit %s --visibility private) or pick another repo." % (repo, repo))
-    d = data_dir()
+    d = Path(clone) if clone else data_dir()
     if (d / ".git").is_dir():
         remote = normalize_remote(_out(["git", "remote", "get-url", "origin"], cwd=d))
         if remote != "github.com/%s" % repo.lower():
@@ -138,11 +138,19 @@ def connect(repo, create=False, wipe=False):
     elif status == "foreign" and not wipe:
         raise SystemExit("repo %s has unrelated content; pick another name or pass --wipe" % repo)
     d = data_dir()
+    d.parent.mkdir(parents=True, exist_ok=True)
+    fresh = d.with_name(d.name + ".new")  # clone aside, verify, and only then replace the old clone
+    if fresh.exists():
+        shutil.rmtree(fresh)
+    try:
+        run(["gh", "repo", "clone", repo, str(fresh)])
+        verify_destination(repo, clone=fresh)
+    except BaseException:
+        shutil.rmtree(fresh, ignore_errors=True)
+        raise
     if d.exists():
         shutil.rmtree(d)
-    d.parent.mkdir(parents=True, exist_ok=True)
-    run(["gh", "repo", "clone", repo, str(d)])
-    verify_destination(repo)
+    fresh.rename(d)
     if status in ("missing", "empty"):
         run(["git", "checkout", "-B", "main"], cwd=d)
     if wipe:
