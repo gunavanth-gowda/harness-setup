@@ -463,6 +463,7 @@ class TestSameHarnessCredentials(Sandbox):
         self.assertEqual(compat.triage(plug, "claude")[0], "viable")
 
 
+@unittest.skipIf(sys.platform == "win32", "protect-main.sh is a maintainer tool for a Unix shell")
 class TestProtectScript(unittest.TestCase):
     def test_missing_classic_protection_is_detected_by_status_code_not_message(self):
         import subprocess, stat
@@ -483,14 +484,14 @@ esac
         shim.chmod(shim.stat().st_mode | stat.S_IEXEC)
         script = Path(__file__).resolve().parent.parent / "scripts" / "protect-main.sh"
         r = subprocess.run(["bash", str(script), "o/r"], capture_output=True, text=True,
-                           env=dict(os.environ, PATH="%s:%s" % (tmp, os.environ["PATH"])))
+                           env=dict(os.environ, PATH=str(tmp) + os.pathsep + os.environ["PATH"]))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("DELETE-CALLED", (tmp / "calls.log").read_text())
         # any other failure reading classic protection must stop the script
         shim.write_text(shim.read_text().replace('echo "gh: Nicht gefunden (HTTP 404)" >&2; exit 1',
                                                  'echo "gh: server error (HTTP 500)" >&2; exit 1'))
         r = subprocess.run(["bash", str(script), "o/r"], capture_output=True, text=True,
-                           env=dict(os.environ, PATH="%s:%s" % (tmp, os.environ["PATH"])))
+                           env=dict(os.environ, PATH=str(tmp) + os.pathsep + os.environ["PATH"]))
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("could not read classic", r.stderr)
 
