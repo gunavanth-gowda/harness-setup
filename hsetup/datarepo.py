@@ -7,7 +7,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from .core import dump_json, hsetup_home, item_id, load_json, now
+from .core import IGNORED_NAMES, dump_json, hsetup_home, item_id, load_json, normalize_remote, now
 
 MARKER = "harness-setup.json"
 SCHEMA = 1
@@ -104,8 +104,38 @@ def repo_check(repo):
     return {"status": "ours" if has_marker else "foreign", "private": info.get("isPrivate")}
 
 
+def verify_destination(repo=None, clone=None):
+    """Refuse to read from / write to anything but a PRIVATE repo that is really the push target.
+    Fails closed: if visibility can't be confirmed, nothing is written or pushed."""
+    repo = repo or load_state().get("repo")
+    if not repo:
+        raise SystemExit("not connected to a data repo yet")
+    info = repo_check(repo)
+    if info["status"] == "missing":
+        raise SystemExit("cannot confirm %s is private (unreachable or deleted); refusing to back up" % repo)
+    if info.get("private") is not True:
+        raise SystemExit("%s is PUBLIC; a setup repo holds personal config. Make it private "
+                         "(gh repo edit %s --visibility private) or pick another repo." % (repo, repo))
+    d = Path(clone) if clone else data_dir()
+    if (d / ".git").is_dir():
+        # `git push` uses the PUSH urls (pushurl / pushInsteadOf), which can differ from the fetch url
+        urls = []
+        for extra in ([], ["--push"]):
+            out = _out(["git", "remote", "get-url", *extra, "--all", "origin"], cwd=d)
+            urls += [u.strip() for u in out.splitlines() if u.strip()]
+        want = "github.com/%s" % repo.lower()
+        bad = sorted({normalize_remote(u) or u for u in urls if normalize_remote(u) != want})
+        if not urls or bad:
+            raise SystemExit("the local data clone pushes to %s, not %s; run the setup skill again"
+                             % (", ".join(bad) or "nowhere (no origin)", repo))
+
+
 def connect(repo, create=False, wipe=False):
-    status = repo_check(repo)["status"]
+    info = repo_check(repo)
+    status = info["status"]
+    if status != "missing" and info.get("private") is not True:
+        raise SystemExit("%s is PUBLIC; refusing to use it for personal config. Make it private "
+                         "(gh repo edit %s --visibility private) or pick another name." % (repo, repo))
     if status == "missing":
         if not create:
             raise SystemExit("repo %s does not exist (pass --create)" % repo)
@@ -114,10 +144,19 @@ def connect(repo, create=False, wipe=False):
     elif status == "foreign" and not wipe:
         raise SystemExit("repo %s has unrelated content; pick another name or pass --wipe" % repo)
     d = data_dir()
+    d.parent.mkdir(parents=True, exist_ok=True)
+    fresh = d.with_name(d.name + ".new")  # clone aside, verify, and only then replace the old clone
+    if fresh.exists():
+        shutil.rmtree(fresh)
+    try:
+        run(["gh", "repo", "clone", repo, str(fresh)])
+        verify_destination(repo, clone=fresh)
+    except BaseException:
+        shutil.rmtree(fresh, ignore_errors=True)
+        raise
     if d.exists():
         shutil.rmtree(d)
-    d.parent.mkdir(parents=True, exist_ok=True)
-    run(["gh", "repo", "clone", repo, str(d)])
+    fresh.rename(d)
     if status in ("missing", "empty"):
         run(["git", "checkout", "-B", "main"], cwd=d)
     if wipe:
@@ -130,7 +169,7 @@ def connect(repo, create=False, wipe=False):
             "# My harness setup\n\nPrivate backup managed by "
             "[harness-setup](https://github.com/gunavanth-gowda/harness-setup). "
             "Layout: `machines/<machine>/<harness>/{global,projects/<project>}`.\n")
-        commit_push("harness-setup: initialise data repo")
+        commit_push("harness-setup: initialise data repo", repo=repo)
     state = load_state()
     state["repo"] = repo
     save_state(state)
@@ -156,8 +195,12 @@ def _identity():
     return ["-c", "user.name=%s" % login, "-c", "user.email=%s@users.noreply.github.com" % login]
 
 
-def commit_push(message, push=True):
+def commit_push(message, push=True, repo=None):
     d = data_dir()
+    if push:  # refuse before committing, so nothing from a refused destination is left in the clone
+        target = repo or load_state().get("repo")
+        if target:
+            verify_destination(target)
     run(["git", "add", "-A"], cwd=d)
     if subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=d).returncode == 0:
         return False
@@ -184,22 +227,36 @@ def _write_items(dst, items, meta):
         it = dict(it)
         src = it.pop("_path", None)
         if src:
-            shutil.copytree(src, files / it["kind"] / it["key"],
-                            ignore=shutil.ignore_patterns("__pycache__", ".DS_Store", ".git"))
+            shutil.copytree(src, files / it["kind"] / it["key"], symlinks=True,
+                            ignore=shutil.ignore_patterns(*IGNORED_NAMES))
         clean.append(it)
     dump_json(dst / "inventory.json", dict(meta, items=clean))
 
 
-def write_capture(root, machine, harness, global_items, projects=None):
-    """projects: {key: {"name", "remote", "items"}}. Projects not passed are kept as-is."""
+def write_capture(root, machine, harness, global_items, projects=None, kinds=None, skipped=None):
+    """projects: {key: {"name", "remote", "items"}}. Projects not passed are kept as-is.
+    `kinds` = the item kinds this capture covers. A restore may only treat an item as
+    deleted when the capture explicitly covered its kind; unknown coverage means no deletes."""
     root = Path(root)
     base = root / "machines" / machine["machine_id"] / harness
-    meta = {"harness": harness, "machine": machine["machine_id"], "captured_at": now()}
-    _write_items(base / "global", global_items, meta)
+    covered = sorted(set(kinds) if kinds is not None else {i["kind"] for i in global_items})
+    # items the capture deliberately left out (e.g. a skill with an escaping symlink): a restore
+    # must never read their absence as "the user removed it"
+    left_out = sorted("%s:%s" % (s["kind"], s["key"]) for s in (skipped or []) if s["kind"] != "project")
+    meta = {"harness": harness, "machine": machine["machine_id"], "captured_at": now(),
+            "kinds": covered, "skipped": left_out}
     index = load_json(root / "projects.json")
+    for key, proj in (projects or {}).items():  # check everything first so a refusal writes nothing
+        known = index.get(key)
+        if known and known.get("remote") != proj.get("remote"):
+            raise SystemExit("project key %s already belongs to a different project (%s vs %s); "
+                             "refusing to overwrite it" % (key, known.get("remote"), proj.get("remote")))
+    _write_items(base / "global", global_items, meta)
     for key, proj in (projects or {}).items():
         _write_items(base / "projects" / key, proj["items"], dict(meta, project=key))
         index[key] = {"name": proj["name"], "remote": proj.get("remote")}
+        if not proj.get("remote"):
+            index[key]["machine"] = machine["machine_id"]  # remote-less: belongs to this machine only
     if index:
         dump_json(root / "projects.json", index)
     mfile = root / "machines" / machine["machine_id"] / "machine.json"
@@ -239,6 +296,38 @@ def load_capture(root, machine, harness, project=None):
             it["_files"] = str(f)
         items.append(it)
     return items
+
+
+def captured_project_keys(root, machine, harness):
+    """Project keys this machine/harness has already captured."""
+    return {p.name for p in Path(root).glob("machines/%s/%s/projects/*" % (machine, harness)) if p.is_dir()}
+
+
+def load_meta(root, machine, harness, project=None):
+    """{"exists", "kinds": set | None, "skipped": set}  (kinds None = legacy/unreadable, coverage unknown)"""
+    base = Path(root) / "machines" / machine / harness
+    base = base / "projects" / project if project else base / "global"
+    inv = base / "inventory.json"
+    if not inv.is_file():
+        return {"exists": False, "kinds": None, "skipped": set()}
+    data = load_json(inv)
+    kinds = data.get("kinds")
+    return {"exists": bool(data), "kinds": set(kinds) if isinstance(kinds, list) else None,
+            "skipped": set(data.get("skipped") or [])}
+
+
+def project_captures(root, key):
+    """Every (machine, harness) that has a capture for this project key."""
+    return [(p.parents[3].name, p.parents[2].name)  # machines/<m>/<h>/projects/<key>/inventory.json
+            for p in sorted(Path(root).glob("machines/*/*/projects/%s/inventory.json" % key))]
+
+
+def project_index(root):
+    """key -> {name, remote, machine?, captures: [machine/harness, ...]} for the whole repo."""
+    out = {}
+    for key, info in load_json(Path(root) / "projects.json").items():
+        out[key] = dict(info, captures=["%s/%s" % c for c in project_captures(root, key)])
+    return out
 
 
 def resolve_sources(root, spec):

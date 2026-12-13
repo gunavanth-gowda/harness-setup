@@ -4,7 +4,8 @@ import shutil
 import tomllib
 from pathlib import Path
 
-from ..core import SELF_MARKETPLACE, item, redact_args, redact_url, redact_values, tree_digest
+from ..core import (SELF_MARKETPLACE, UNREADABLE, item, redact_args, redact_url, redact_values, skip, source_id,
+                    tree_digest, unsafe_links)
 
 NAME = "codex"
 CLI = "codex"
@@ -22,16 +23,20 @@ def detect():
 
 
 def config():
+    path = home() / "config.toml"
+    if not path.exists():
+        return {}
     try:
-        return tomllib.loads((home() / "config.toml").read_text(encoding="utf-8"))
+        return tomllib.loads(path.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError):
+        UNREADABLE.append(str(path))  # present but unparsable: callers must not treat it as empty
         return {}
 
 
 def neutral_source(m):
     m = m or {}
     if m.get("source_type") == "git":
-        url = m.get("source", "")
+        url = redact_url(m["source"]) if m.get("source") else None
         return {"type": "git", "url": url, "ref": m.get("ref")}
     if m.get("source_type") == "local":
         return {"type": "local", "path": m.get("source")}
@@ -69,6 +74,10 @@ def capture_global():
     if skills.is_dir():
         for d in sorted(p for p in skills.iterdir()
                         if not p.name.startswith(".") and (p / "SKILL.md").is_file()):
+            bad = unsafe_links(d)
+            if bad:
+                skip("skill", d.name, "symlink leaves the skill folder: " + "; ".join(bad[:3]))
+                continue
             it = item("skill", d.name, payload={"digest": tree_digest(d)})
             it["_path"] = str(d)
             items.append(it)
@@ -77,9 +86,13 @@ def capture_global():
         items.append(item("instructions", "global", payload={"text": md.read_text(encoding="utf-8")}))
     mem = home() / "memories"
     if mem.is_dir() and any(mem.iterdir()):
-        it = item("memory", "home", payload={"digest": tree_digest(mem)})
-        it["_path"] = str(mem)
-        items.append(it)
+        bad = unsafe_links(mem)
+        if bad:
+            skip("memory", "home", "symlink leaves the memory folder: " + "; ".join(bad[:3]))
+        else:
+            it = item("memory", "home", payload={"digest": tree_digest(mem)})
+            it["_path"] = str(mem)
+            items.append(it)
     for key, value in sorted(cfg.items()):
         if not isinstance(value, (dict, list)) and key not in SKIP_SETTINGS:
             items.append(item("setting", "config.toml#" + key,
@@ -137,7 +150,7 @@ def install_actions(it, files_dir=None, project_path=None, known_marketplaces=()
         mkt = key.split("@", 1)[1]
         if mkt not in known_marketplaces:
             args = marketplace_add_args(it.get("source"))
-            if args:
+            if args and not any("<SET-ME:" in a for a in args):
                 acts.append({"run": [CLI, "plugin", "marketplace", "add"] + args})
         acts.append({"run": [CLI, "plugin", "add", key]})
         return acts
@@ -173,5 +186,12 @@ def remove_actions(it, project_path=None):
 
 
 def known_marketplaces():
-    return set(config().get("marketplaces") or {}) | {"openai-bundled", "openai-curated",
-                                                       "openai-primary-runtime"}
+    """name -> where it really comes from (None if it can't be told)."""
+    known = {name: source_id(neutral_source(m)) for name, m in (config().get("marketplaces") or {}).items()}
+    for bundled in ("openai-bundled", "openai-curated", "openai-primary-runtime"):
+        known[bundled] = "bundled:" + bundled  # always the harness's own, wherever this machine keeps it
+    return known
+
+
+def recovery_paths(project_path=None):
+    return [str(home() / "config.toml")]

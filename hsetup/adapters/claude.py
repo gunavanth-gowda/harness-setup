@@ -5,9 +5,9 @@ import re
 import shutil
 from pathlib import Path
 
-from ..core import (SELF_MARKETPLACE, git_remote, item, load_json, normalize_remote,
-                    project_key, redact_args, redact_url, redact_values,
-                    tree_digest)
+from ..core import (SELF_MARKETPLACE, git_remote, item, load_json_checked as load_json, normalize_remote,
+                    project_key, redact_args, redact_url, redact_values, skip, source_id,
+                    tree_digest, unsafe_links)
 
 NAME = "claude"
 CLI = "claude"
@@ -44,7 +44,7 @@ def neutral_source(src):
     if kind == "github":
         return {"type": "github", "repo": src.get("repo"), "ref": src.get("ref")}
     if kind in ("git", "url"):
-        return {"type": "git", "url": src.get("url"), "ref": src.get("ref")}
+        return {"type": "git", "url": redact_url(src["url"]) if src.get("url") else None, "ref": src.get("ref")}
     if kind in ("directory", "file"):
         return {"type": "local", "path": src.get("path")}
     return {"type": "unknown", "raw": src} if src else None
@@ -115,6 +115,10 @@ def capture_global():
     skills = home() / "skills"
     if skills.is_dir():
         for d in sorted(p for p in skills.iterdir() if (p / "SKILL.md").is_file()):
+            bad = unsafe_links(d)
+            if bad:
+                skip("skill", d.name, "symlink leaves the skill folder: " + "; ".join(bad[:3]))
+                continue
             it = item("skill", d.name, payload={"digest": tree_digest(d)})
             it["_path"] = str(d)
             items.append(it)
@@ -123,9 +127,13 @@ def capture_global():
         items.append(item("instructions", "global", payload={"text": md.read_text(encoding="utf-8")}))
     mem = memory_dir()
     if mem.is_dir() and any(mem.iterdir()):
-        it = item("memory", "home", payload={"digest": tree_digest(mem)})
-        it["_path"] = str(mem)
-        items.append(it)
+        bad = unsafe_links(mem)
+        if bad:
+            skip("memory", "home", "symlink leaves the memory folder: " + "; ".join(bad[:3]))
+        else:
+            it = item("memory", "home", payload={"digest": tree_digest(mem)})
+            it["_path"] = str(mem)
+            items.append(it)
     items += _setting_items("settings.json", settings)
     local = load_json(home() / "settings.local.json")
     items += _setting_items("settings.local.json", local)
@@ -140,7 +148,7 @@ def project_candidates():
             continue
         remote = git_remote(p)
         out.append({"path": str(p), "name": p.name, "remote": normalize_remote(remote),
-                    "key": project_key(remote, p.name)})
+                    "key": project_key(remote, p.name, path=str(p))})
     return out
 
 
@@ -194,7 +202,7 @@ def install_actions(it, files_dir=None, project_path=None, known_marketplaces=()
         mkt = key.split("@", 1)[1]
         if mkt not in known_marketplaces:
             arg = marketplace_add_arg(it.get("source"))
-            if arg:
+            if arg and "<SET-ME:" not in arg:
                 acts.append({"run": [CLI, "plugin", "marketplace", "add", arg]})
         acts.append({"run": [CLI, "plugin", "install", key]})
         return acts
@@ -236,6 +244,24 @@ def remove_actions(it, project_path=None):
 
 
 def known_marketplaces():
-    known = set(load_json(home() / "plugins" / "known_marketplaces.json"))
-    known |= set(load_json(home() / "settings.json").get("extraKnownMarketplaces") or {})
+    """name -> where it really comes from (None if it can't be told)."""
+    known = {name: source_id(neutral_source((m or {}).get("source")))
+             for name, m in load_json(home() / "plugins" / "known_marketplaces.json").items()}
+    for name, m in (load_json(home() / "settings.json").get("extraKnownMarketplaces") or {}).items():
+        known.setdefault(name, source_id(neutral_source((m or {}).get("source"))))
     return known
+
+
+def recovery_paths(project_path=None):
+    """Config files a plugin/MCP command can change. Everything is copied for recovery; on a failed
+    step only what the commands themselves own is rolled back, and busy files only by key
+    (the running session rewrites ~/.claude.json and settings.json constantly)."""
+    plugins = home() / "plugins"
+    out = [{"path": str(plugins / "installed_plugins.json")}, {"path": str(plugins / "known_marketplaces.json")},
+           {"path": str(home() / "settings.json"), "keys": [["enabledPlugins"], ["extraKnownMarketplaces"]]},
+           {"path": str(home() / "settings.local.json"), "rollback": False},
+           {"path": str(claude_json()), "keys": [["mcpServers"]] + (
+               [["projects", str(project_path), "mcpServers"]] if project_path else [])}]
+    if project_path:
+        out.append({"path": str(Path(project_path) / ".claude" / "settings.local.json"), "rollback": False})
+    return out

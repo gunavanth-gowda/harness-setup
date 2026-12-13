@@ -51,7 +51,9 @@ Run `hsetup repo-check <owner/repo>` and act on `status`:
 **Wipe** deletes everything in that repo's working tree (git history keeps it). Only offer it
 for `foreign`, and only after a *second* confirmation that repeats the exact repo name. Then pass `--wipe`.
 
-Warn if `private` is false: a setup repo should be private.
+`hsetup` refuses any repo that is not private, now and before every backup, and checks that the
+local clone really pushes to it. If it says the repo is PUBLIC, tell the user to make it private
+(`gh repo edit <owner/repo> --visibility private`) or pick another name. Never work around this.
 
 ## 4. Name this machine
 
